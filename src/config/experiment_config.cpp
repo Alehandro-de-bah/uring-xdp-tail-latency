@@ -22,4 +22,4 @@ std::vector<std::string> ExperimentConfig::validate() const {
     return errors;
 }
 
-}  // namespace latency_lab::config
+} // namespace latency_lab::config

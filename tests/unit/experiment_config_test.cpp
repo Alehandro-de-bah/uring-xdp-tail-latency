@@ -9,7 +9,7 @@ int fail(const char* message) {
     return 1;
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     using latency_lab::config::ExperimentConfig;

@@ -41,6 +41,29 @@ elseif(MSVC)
     endforeach()
 endif()
 
+set(LATENCY_LAB_CXX_FILES
+    app/main.cpp
+    include/latency_lab/config/experiment_config.hpp
+    src/config/experiment_config.cpp
+    tests/unit/experiment_config_test.cpp
+)
+
+find_program(CLANG_FORMAT_EXECUTABLE NAMES clang-format)
+if(CLANG_FORMAT_EXECUTABLE)
+    add_custom_target(format
+        COMMAND "${CLANG_FORMAT_EXECUTABLE}" -i ${LATENCY_LAB_CXX_FILES}
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        COMMENT "Formatting C++ sources"
+        VERBATIM
+    )
+    add_custom_target(format-check
+        COMMAND "${CLANG_FORMAT_EXECUTABLE}" --dry-run --Werror ${LATENCY_LAB_CXX_FILES}
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        COMMENT "Checking C++ formatting"
+        VERBATIM
+    )
+endif()
+
 if(BUILD_TESTING)
     add_executable(experiment_config_test
         tests/unit/experiment_config_test.cpp

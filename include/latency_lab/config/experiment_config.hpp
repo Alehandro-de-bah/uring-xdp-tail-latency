@@ -19,4 +19,4 @@ struct ExperimentConfig {
     [[nodiscard]] std::vector<std::string> validate() const;
 };
 
-}  // namespace latency_lab::config
+} // namespace latency_lab::config
