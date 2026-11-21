@@ -84,7 +84,7 @@ sudo bpftool version
 Собирать и особенно проводить измерения рекомендуется из файловой системы Linux (например, `~/projects/uring-xdp-tail-latency`), а не из `/mnt/c` или каталога OneDrive: так меньше влияния файлового обмена и проблем с временными метками. После перехода в корень репозитория:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ./build/latency_lab --help
