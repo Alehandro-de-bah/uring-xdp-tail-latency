@@ -1,5 +1,9 @@
 #include "latency_lab/config/experiment_config.hpp"
 
+#ifdef LATENCY_LAB_HAS_LINUX_NETWORK_TOOLS
+#include "latency_lab/benchmark/tcp_benchmark.hpp"
+#endif
+
 #ifdef LATENCY_LAB_HAS_IO_URING
 #include "latency_lab/io/tcp_echo_server.hpp"
 #endif
@@ -21,6 +25,15 @@ void print_usage(std::ostream& output) {
            << "  --queue-depth N      io_uring queue depth (default: 256)\n"
            << "  --max-connections N  Maximum concurrent clients (default: 256)\n"
            << "  --buffer-size N      Per-client buffer in bytes (default: 16384)\n"
+           << "\n"
+           << "Usage: latency_lab bench [options]\n"
+           << "Options:\n"
+           << "  --host ADDRESS       Server IPv4 address (default: 127.0.0.1)\n"
+           << "  --port PORT          Server TCP port (default: 9000)\n"
+           << "  --warmup-seconds N   Warm-up time (default: 2)\n"
+           << "  --duration-seconds N Measurement time (default: 10)\n"
+           << "  --payload-size N     Request size in bytes (default: 64)\n"
+           << "  --output FILE        CSV output path (default: results/latency.csv)\n"
            << "  --help               Show this help\n";
 }
 
@@ -66,6 +79,40 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
     return config;
 }
 
+latency_lab::benchmark::TcpBenchmarkConfig parse_benchmark_arguments(int argc, char* argv[]) {
+    latency_lab::benchmark::TcpBenchmarkConfig config;
+
+    for (int index = 2; index < argc; ++index) {
+        const std::string_view option(argv[index]);
+        if (index + 1 >= argc) {
+            throw std::invalid_argument(std::string("missing value for ") + std::string(option));
+        }
+
+        const std::string_view value(argv[++index]);
+        if (option == "--host") {
+            config.host = value;
+        } else if (option == "--port") {
+            const auto port = parse_integer<std::uint32_t>(value, "--port");
+            if (port == 0 || port > UINT16_MAX) {
+                throw std::invalid_argument("--port must be between 1 and 65535");
+            }
+            config.port = static_cast<std::uint16_t>(port);
+        } else if (option == "--warmup-seconds") {
+            config.warmup_seconds = parse_integer<std::uint32_t>(value, "--warmup-seconds");
+        } else if (option == "--duration-seconds") {
+            config.duration_seconds = parse_integer<std::uint32_t>(value, "--duration-seconds");
+        } else if (option == "--payload-size") {
+            config.payload_size = parse_integer<std::uint32_t>(value, "--payload-size");
+        } else if (option == "--output") {
+            config.output_path = value;
+        } else {
+            throw std::invalid_argument(std::string("unknown option: ") + std::string(option));
+        }
+    }
+
+    return config;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -73,7 +120,8 @@ int main(int argc, char* argv[]) {
         print_usage(argc < 2 ? std::cerr : std::cout);
         return argc < 2 ? 2 : 0;
     }
-    if (std::string_view(argv[1]) != "serve") {
+    const std::string_view command(argv[1]);
+    if (command != "serve" && command != "bench") {
         std::cerr << "Unknown command: " << argv[1] << '\n';
         print_usage(std::cerr);
         return 2;
@@ -86,6 +134,22 @@ int main(int argc, char* argv[]) {
     }
 
     try {
+        if (command == "bench") {
+#ifdef LATENCY_LAB_HAS_LINUX_NETWORK_TOOLS
+            const auto config = parse_benchmark_arguments(argc, argv);
+            const auto validation_error = config.validate();
+            if (!validation_error.empty()) {
+                std::cerr << "Configuration error: " << validation_error << '\n';
+                return 2;
+            }
+            latency_lab::benchmark::run_tcp_benchmark(config);
+            return 0;
+#else
+            std::cerr << "This build does not include Linux network tools.\n";
+            return 1;
+#endif
+        }
+
         const auto config = parse_arguments(argc, argv);
         const auto config_errors = config.validate();
         if (!config_errors.empty()) {

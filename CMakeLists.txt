@@ -28,6 +28,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
 
+    add_library(latency_benchmark
+        src/benchmark/tcp_benchmark.cpp
+    )
+    target_include_directories(latency_benchmark
+        PUBLIC
+            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    )
+    target_compile_features(latency_benchmark PUBLIC cxx_std_20)
+    target_link_libraries(latency_lab PRIVATE latency_benchmark)
+    target_compile_definitions(latency_lab PRIVATE LATENCY_LAB_HAS_LINUX_NETWORK_TOOLS)
+
     add_library(latency_io_uring
         src/io_uring/tcp_echo_server.cpp
     )
@@ -44,6 +55,9 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set(LATENCY_LAB_WARNING_TARGETS latency_core latency_lab)
+    if(TARGET latency_benchmark)
+        list(APPEND LATENCY_LAB_WARNING_TARGETS latency_benchmark)
+    endif()
     if(TARGET latency_io_uring)
         list(APPEND LATENCY_LAB_WARNING_TARGETS latency_io_uring)
     endif()
@@ -65,10 +79,13 @@ endif()
 
 set(LATENCY_LAB_CXX_FILES
     app/main.cpp
+    include/latency_lab/benchmark/tcp_benchmark.hpp
     include/latency_lab/config/experiment_config.hpp
     include/latency_lab/io/tcp_echo_server.hpp
+    src/benchmark/tcp_benchmark.cpp
     src/config/experiment_config.cpp
     src/io_uring/tcp_echo_server.cpp
+    tests/unit/tcp_benchmark_config_test.cpp
     tests/unit/experiment_config_test.cpp
 )
 
@@ -109,6 +126,27 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME experiment_config COMMAND experiment_config_test)
+
+    if(TARGET latency_benchmark)
+        add_executable(tcp_benchmark_config_test
+            tests/unit/tcp_benchmark_config_test.cpp
+        )
+        target_link_libraries(tcp_benchmark_config_test PRIVATE latency_benchmark)
+        target_compile_features(tcp_benchmark_config_test PRIVATE cxx_std_20)
+
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(tcp_benchmark_config_test PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+                -Wconversion
+                -Wsign-conversion
+                -Wshadow
+            )
+        endif()
+
+        add_test(NAME tcp_benchmark_config COMMAND tcp_benchmark_config_test)
+    endif()
 
     if(TARGET latency_io_uring)
         find_package(Python3 COMPONENTS Interpreter QUIET)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 
 import concurrent.futures
+import csv
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -82,6 +84,41 @@ def main():
 
         if results != payloads:
             raise AssertionError("server response did not match the request payload")
+
+        with tempfile.TemporaryDirectory() as output_directory:
+            output_path = f"{output_directory}/samples.csv"
+            benchmark = subprocess.run(
+                [
+                    executable,
+                    "bench",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--warmup-seconds",
+                    "0",
+                    "--duration-seconds",
+                    "1",
+                    "--payload-size",
+                    "128",
+                    "--output",
+                    output_path,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            with open(output_path, newline="", encoding="utf-8") as samples_file:
+                samples = list(csv.DictReader(samples_file))
+            if not samples:
+                raise AssertionError("benchmark did not write any CSV samples")
+            if any(int(row["payload_bytes"]) != 128 for row in samples):
+                raise AssertionError("benchmark CSV contains an unexpected payload size")
+            if len({row["run_id"] for row in samples}) != 1:
+                raise AssertionError("benchmark CSV should contain exactly one run")
+            if "P99=" not in benchmark.stdout:
+                raise AssertionError("benchmark summary does not contain P99 latency")
 
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=5)
