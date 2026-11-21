@@ -24,8 +24,30 @@ add_executable(latency_lab
 )
 target_link_libraries(latency_lab PRIVATE latency::core)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
+
+    add_library(latency_io_uring
+        src/io_uring/tcp_echo_server.cpp
+    )
+    target_link_libraries(latency_io_uring
+        PUBLIC latency::core
+        PRIVATE PkgConfig::LIBURING
+    )
+    target_compile_features(latency_io_uring PUBLIC cxx_std_20)
+    target_link_libraries(latency_lab PRIVATE latency_io_uring)
+    target_compile_definitions(latency_lab PRIVATE LATENCY_LAB_HAS_IO_URING)
+else()
+    message(STATUS "io_uring server is available only on Linux; building config-only CLI")
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    foreach(target latency_core latency_lab)
+    set(LATENCY_LAB_WARNING_TARGETS latency_core latency_lab)
+    if(TARGET latency_io_uring)
+        list(APPEND LATENCY_LAB_WARNING_TARGETS latency_io_uring)
+    endif()
+    foreach(target IN LISTS LATENCY_LAB_WARNING_TARGETS)
         target_compile_options(${target} PRIVATE
             -Wall
             -Wextra
@@ -44,7 +66,9 @@ endif()
 set(LATENCY_LAB_CXX_FILES
     app/main.cpp
     include/latency_lab/config/experiment_config.hpp
+    include/latency_lab/io/tcp_echo_server.hpp
     src/config/experiment_config.cpp
+    src/io_uring/tcp_echo_server.cpp
     tests/unit/experiment_config_test.cpp
 )
 
@@ -85,4 +109,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME experiment_config COMMAND experiment_config_test)
+
+    if(TARGET latency_io_uring)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(
+                NAME tcp_echo_integration
+                COMMAND Python3::Interpreter
+                    "${PROJECT_SOURCE_DIR}/tests/integration/tcp_echo_test.py"
+                    "$<TARGET_FILE:latency_lab>"
+            )
+        else()
+            message(WARNING "Python 3 not found; TCP echo integration test will not be registered")
+        endif()
+    endif()
 endif()
