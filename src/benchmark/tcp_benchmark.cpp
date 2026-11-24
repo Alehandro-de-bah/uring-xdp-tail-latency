@@ -177,8 +177,7 @@ std::string TcpBenchmarkConfig::validate() const {
 }
 
 void run_tcp_benchmark(const TcpBenchmarkConfig& config) {
-    const auto validation_error = config.validate();
-    if (!validation_error.empty()) {
+    if (const auto validation_error = config.validate(); !validation_error.empty()) {
         throw std::invalid_argument(validation_error);
     }
 
