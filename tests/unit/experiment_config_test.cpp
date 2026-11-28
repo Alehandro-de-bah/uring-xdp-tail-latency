@@ -1,6 +1,7 @@
 #include "latency_lab/config/experiment_config.hpp"
 
 #include <iostream>
+#include <limits>
 
 namespace {
 
@@ -34,6 +35,27 @@ int main() {
     invalid_batch.io_uring.batch_size = invalid_batch.io_uring.queue_depth + 1;
     if (invalid_batch.validate().empty()) {
         return fail("batch size greater than queue depth should be rejected");
+    }
+
+    auto invalid_sq_thread_idle = ExperimentConfig{};
+    invalid_sq_thread_idle.io_uring.sq_thread_idle = 10;
+    if (invalid_sq_thread_idle.validate().empty()) {
+        return fail("SQPOLL idle time without SQPOLL should be rejected");
+    }
+
+    auto valid_sqpoll = ExperimentConfig{};
+    valid_sqpoll.io_uring.sqpoll = true;
+    valid_sqpoll.io_uring.sq_thread_idle = 10;
+    if (!valid_sqpoll.validate().empty()) {
+        return fail("SQPOLL with a non-zero idle time should be valid");
+    }
+
+    auto oversized_fixed_buffer_pool = ExperimentConfig{};
+    oversized_fixed_buffer_pool.io_uring.fixed_buffers = true;
+    oversized_fixed_buffer_pool.server.max_connections =
+        static_cast<std::uint32_t>(std::numeric_limits<std::uint16_t>::max()) + 2U;
+    if (oversized_fixed_buffer_pool.validate().empty()) {
+        return fail("fixed buffer pools exceeding the buffer index range should be rejected");
     }
 
     auto invalid_duration = ExperimentConfig{};

@@ -9,6 +9,10 @@ namespace latency_lab::config {
 struct IoUringConfig {
     std::uint32_t queue_depth{256};
     std::uint32_t batch_size{32};
+    bool sqpoll{false};
+    std::uint32_t sq_thread_idle{0};
+    bool fixed_buffers{false};
+    bool fixed_files{false};
 };
 
 struct ServerConfig {

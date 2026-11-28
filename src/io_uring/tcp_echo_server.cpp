@@ -5,14 +5,17 @@
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <liburing.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -32,7 +35,7 @@ void handle_stop_signal(int) {
 
 class SignalHandlers {
   public:
-    SignalHandlers() {
+    explicit SignalHandlers(bool ignore_sigpipe) : ignore_sigpipe_(ignore_sigpipe) {
         struct sigaction action {};
         action.sa_handler = handle_stop_signal;
         sigemptyset(&action.sa_mask);
@@ -48,6 +51,18 @@ class SignalHandlers {
             throw std::system_error(error, std::generic_category(), "install SIGTERM handler");
         }
 
+        if (ignore_sigpipe_) {
+            struct sigaction ignore_action {};
+            ignore_action.sa_handler = SIG_IGN;
+            sigemptyset(&ignore_action.sa_mask);
+            if (sigaction(SIGPIPE, &ignore_action, &old_pipe_) != 0) {
+                const int error = errno;
+                sigaction(SIGINT, &old_interrupt_, nullptr);
+                sigaction(SIGTERM, &old_terminate_, nullptr);
+                throw std::system_error(error, std::generic_category(), "ignore SIGPIPE");
+            }
+        }
+
         stop_requested = 0;
         active_ = true;
     }
@@ -56,6 +71,9 @@ class SignalHandlers {
         if (active_) {
             sigaction(SIGINT, &old_interrupt_, nullptr);
             sigaction(SIGTERM, &old_terminate_, nullptr);
+            if (ignore_sigpipe_) {
+                sigaction(SIGPIPE, &old_pipe_, nullptr);
+            }
         }
     }
 
@@ -65,6 +83,8 @@ class SignalHandlers {
   private:
     struct sigaction old_interrupt_ {};
     struct sigaction old_terminate_ {};
+    struct sigaction old_pipe_ {};
+    bool ignore_sigpipe_;
     bool active_{false};
 };
 
@@ -111,12 +131,23 @@ struct Operation {
 };
 
 struct Client {
-    explicit Client(int socket, std::size_t buffer_size)
-        : fd(socket), buffer(buffer_size), receive{OperationKind::receive, this},
+    Client(int socket, std::size_t client_buffer_size, std::uint32_t client_resource_slot,
+           char* registered_buffer)
+        : fd(socket), owned_buffer(registered_buffer == nullptr ? client_buffer_size : 0),
+          buffer(registered_buffer == nullptr ? owned_buffer.data() : registered_buffer),
+          buffer_size(client_buffer_size),
+          buffer_index(static_cast<std::uint16_t>(client_resource_slot)),
+          fixed_file_index(static_cast<int>(client_resource_slot + 1U)),
+          resource_slot(client_resource_slot), receive{OperationKind::receive, this},
           send{OperationKind::send, this} {}
 
     FileDescriptor fd;
-    std::vector<char> buffer;
+    std::vector<char> owned_buffer;
+    char* buffer;
+    std::size_t buffer_size;
+    std::uint16_t buffer_index;
+    int fixed_file_index;
+    std::uint32_t resource_slot;
     std::size_t bytes_to_send{0};
     std::size_t bytes_sent{0};
     Operation receive;
@@ -132,11 +163,33 @@ class TcpEchoServer {
         }
 
         create_listener();
-        const int result = io_uring_queue_init(config_.io_uring.queue_depth, &ring_, 0);
+        io_uring_params parameters{};
+        if (config_.io_uring.sqpoll) {
+            parameters.flags = IORING_SETUP_SQPOLL;
+            parameters.sq_thread_idle = config_.io_uring.sq_thread_idle;
+        }
+
+        const int result =
+            io_uring_queue_init_params(config_.io_uring.queue_depth, &ring_, &parameters);
         if (result < 0) {
             throw std::system_error(-result, std::generic_category(), "initialize io_uring");
         }
         ring_initialized_ = true;
+
+        try {
+            initialize_client_slots();
+            if (config_.io_uring.fixed_buffers) {
+                register_fixed_buffers();
+            }
+            if (config_.io_uring.fixed_files) {
+                register_fixed_files();
+            }
+        } catch (...) {
+            io_uring_queue_exit(&ring_);
+            ring_initialized_ = false;
+            throw;
+        }
+
         accept_.kind = OperationKind::accept;
     }
 
@@ -150,7 +203,8 @@ class TcpEchoServer {
     TcpEchoServer& operator=(const TcpEchoServer&) = delete;
 
     void run() {
-        SignalHandlers signal_handlers;
+        SignalHandlers signal_handlers(config_.io_uring.fixed_buffers);
+        std::vector<io_uring_cqe*> completions(config_.io_uring.batch_size);
         submit_accept();
 
         std::cout << "Listening on " << config_.server.bind_address << ':' << bound_port_
@@ -159,27 +213,104 @@ class TcpEchoServer {
                   << std::flush;
 
         while (stop_requested == 0) {
-            io_uring_cqe* completion = nullptr;
-            const int result = io_uring_wait_cqe(&ring_, &completion);
-            if (result == -EINTR && stop_requested != 0) {
-                break;
-            }
-            if (result < 0) {
-                throw std::system_error(-result, std::generic_category(), "wait for io_uring CQE");
+            submit_pending();
+
+            unsigned completion_count = io_uring_peek_batch_cqe(
+                &ring_, completions.data(), static_cast<unsigned>(completions.size()));
+            if (completion_count == 0) {
+                io_uring_cqe* completion = nullptr;
+                const int result = io_uring_wait_cqe(&ring_, &completion);
+                if (result == -EINTR && stop_requested != 0) {
+                    break;
+                }
+                if (result < 0) {
+                    throw std::system_error(-result, std::generic_category(),
+                                            "wait for io_uring CQE");
+                }
+
+                completion_count = io_uring_peek_batch_cqe(
+                    &ring_, completions.data(), static_cast<unsigned>(completions.size()));
+                if (completion_count == 0) {
+                    completions[0] = completion;
+                    completion_count = 1;
+                }
             }
 
-            auto* operation = static_cast<Operation*>(io_uring_cqe_get_data(completion));
-            const int completion_result = completion->res;
-            io_uring_cqe_seen(&ring_, completion);
-
-            if (operation == nullptr) {
-                throw std::runtime_error("io_uring completion has no associated operation");
+            for (unsigned index = 0; index < completion_count; ++index) {
+                auto* completion = completions[index];
+                auto* operation = static_cast<Operation*>(io_uring_cqe_get_data(completion));
+                if (operation == nullptr) {
+                    throw std::runtime_error("io_uring completion has no associated operation");
+                }
+                handle_completion(*operation, completion->res);
             }
-            handle_completion(*operation, completion_result);
+            io_uring_cq_advance(&ring_, completion_count);
         }
     }
 
   private:
+    void initialize_client_slots() {
+        if (!config_.io_uring.fixed_buffers && !config_.io_uring.fixed_files) {
+            return;
+        }
+
+        free_client_slots_.reserve(config_.server.max_connections);
+        for (std::size_t slot = config_.server.max_connections; slot > 0; --slot) {
+            free_client_slots_.push_back(static_cast<std::uint32_t>(slot - 1));
+        }
+    }
+
+    void register_fixed_buffers() {
+        const auto connection_count = static_cast<std::size_t>(config_.server.max_connections);
+        const auto buffer_size = static_cast<std::size_t>(config_.server.buffer_size);
+        if (connection_count > fixed_buffer_storage_.max_size() / buffer_size) {
+            throw std::length_error("fixed buffer pool size exceeds the supported allocation size");
+        }
+
+        fixed_buffer_storage_.resize(connection_count * buffer_size);
+        std::vector<iovec> buffers(connection_count);
+        for (std::size_t index = 0; index < connection_count; ++index) {
+            buffers[index].iov_base = fixed_buffer_storage_.data() + (index * buffer_size);
+            buffers[index].iov_len = buffer_size;
+        }
+
+        const int result = io_uring_register_buffers(&ring_, buffers.data(),
+                                                     static_cast<unsigned>(buffers.size()));
+        if (result < 0) {
+            throw std::system_error(-result, std::generic_category(), "register io_uring buffers");
+        }
+    }
+
+    void register_fixed_files() {
+        const auto table_size = static_cast<std::size_t>(config_.server.max_connections) + 1;
+        std::vector<int> files(table_size, -1);
+        files[0] = listener_.get();
+        const int result =
+            io_uring_register_files(&ring_, files.data(), static_cast<unsigned>(files.size()));
+        if (result < 0) {
+            throw std::system_error(-result, std::generic_category(), "register io_uring files");
+        }
+    }
+
+    std::uint32_t acquire_client_slot() {
+        if (free_client_slots_.empty()) {
+            throw std::runtime_error("no io_uring client resource slot is available");
+        }
+        const auto slot = free_client_slots_.back();
+        free_client_slots_.pop_back();
+        return slot;
+    }
+
+    void update_fixed_file(std::uint32_t slot, int fd) {
+        const int result = io_uring_register_files_update(&ring_, slot + 1, &fd, 1);
+        if (result < 0) {
+            throw std::system_error(-result, std::generic_category(), "update io_uring file table");
+        }
+        if (result != 1) {
+            throw std::runtime_error("io_uring did not update the requested registered file");
+        }
+    }
+
     void create_listener() {
         sockaddr_in address{};
         address.sin_family = AF_INET;
@@ -222,10 +353,7 @@ class TcpEchoServer {
     io_uring_sqe* get_submission_entry() {
         auto* entry = io_uring_get_sqe(&ring_);
         if (entry == nullptr) {
-            const int result = io_uring_submit(&ring_);
-            if (result < 0) {
-                throw std::system_error(-result, std::generic_category(), "submit io_uring queue");
-            }
+            submit_pending();
             entry = io_uring_get_sqe(&ring_);
         }
         if (entry == nullptr) {
@@ -234,14 +362,28 @@ class TcpEchoServer {
         return entry;
     }
 
+    void submit_pending() {
+        while (queued_entries_ > 0) {
+            const int result = io_uring_submit(&ring_);
+            if (result < 0) {
+                throw std::system_error(-result, std::generic_category(), "submit io_uring queue");
+            }
+            if (result == 0) {
+                if (config_.io_uring.sqpoll) {
+                    queued_entries_ = 0;
+                    return;
+                }
+                throw std::runtime_error("io_uring did not submit the queued operations");
+            }
+            queued_entries_ -= std::min(queued_entries_, static_cast<std::size_t>(result));
+        }
+    }
+
     void submit(io_uring_sqe* entry, Operation& operation) {
         io_uring_sqe_set_data(entry, &operation);
-        const int result = io_uring_submit(&ring_);
-        if (result < 0) {
-            throw std::system_error(-result, std::generic_category(), "submit io_uring operation");
-        }
-        if (result == 0) {
-            throw std::runtime_error("io_uring did not submit the requested operation");
+        ++queued_entries_;
+        if (queued_entries_ >= config_.io_uring.batch_size) {
+            submit_pending();
         }
     }
 
@@ -249,23 +391,45 @@ class TcpEchoServer {
         accept_.address = {};
         accept_.address_length = sizeof(accept_.address);
         auto* entry = get_submission_entry();
-        io_uring_prep_accept(&*entry, listener_.get(),
-                             reinterpret_cast<sockaddr*>(&accept_.address), &accept_.address_length,
-                             SOCK_CLOEXEC | SOCK_NONBLOCK);
+        const int listener_fd = config_.io_uring.fixed_files ? 0 : listener_.get();
+        io_uring_prep_accept(entry, listener_fd, reinterpret_cast<sockaddr*>(&accept_.address),
+                             &accept_.address_length, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (config_.io_uring.fixed_files) {
+            io_uring_sqe_set_flags(entry, IOSQE_FIXED_FILE);
+        }
         submit(entry, accept_);
     }
 
     void submit_receive(Client& client) {
         auto* entry = get_submission_entry();
-        io_uring_prep_recv(entry, client.fd.get(), client.buffer.data(), client.buffer.size(), 0);
+        const int fd = config_.io_uring.fixed_files ? client.fixed_file_index : client.fd.get();
+        if (config_.io_uring.fixed_buffers) {
+            io_uring_prep_read_fixed(entry, fd, client.buffer,
+                                     static_cast<unsigned>(client.buffer_size), 0,
+                                     client.buffer_index);
+        } else {
+            io_uring_prep_recv(entry, fd, client.buffer, client.buffer_size, 0);
+        }
+        if (config_.io_uring.fixed_files) {
+            io_uring_sqe_set_flags(entry, IOSQE_FIXED_FILE);
+        }
         submit(entry, client.receive);
     }
 
     void submit_send(Client& client) {
         const auto remaining = client.bytes_to_send - client.bytes_sent;
         auto* entry = get_submission_entry();
-        io_uring_prep_send(entry, client.fd.get(), client.buffer.data() + client.bytes_sent,
-                           remaining, MSG_NOSIGNAL);
+        const int fd = config_.io_uring.fixed_files ? client.fixed_file_index : client.fd.get();
+        if (config_.io_uring.fixed_buffers) {
+            io_uring_prep_write_fixed(entry, fd, client.buffer + client.bytes_sent,
+                                      static_cast<unsigned>(remaining), 0, client.buffer_index);
+        } else {
+            io_uring_prep_send(entry, fd, client.buffer + client.bytes_sent, remaining,
+                               MSG_NOSIGNAL);
+        }
+        if (config_.io_uring.fixed_files) {
+            io_uring_sqe_set_flags(entry, IOSQE_FIXED_FILE);
+        }
         submit(entry, client.send);
     }
 
@@ -297,8 +461,19 @@ class TcpEchoServer {
                 }
 
                 const int client_fd = accepted_socket.get();
+                const auto resource_slot = free_client_slots_.empty() ? 0 : acquire_client_slot();
+                char* registered_buffer = nullptr;
+                if (config_.io_uring.fixed_buffers) {
+                    const auto buffer_offset =
+                        static_cast<std::size_t>(resource_slot) * config_.server.buffer_size;
+                    registered_buffer = fixed_buffer_storage_.data() + buffer_offset;
+                }
                 auto client =
-                    std::make_unique<Client>(accepted_socket.release(), config_.server.buffer_size);
+                    std::make_unique<Client>(accepted_socket.release(), config_.server.buffer_size,
+                                             resource_slot, registered_buffer);
+                if (config_.io_uring.fixed_files) {
+                    update_fixed_file(resource_slot, client_fd);
+                }
                 auto [position, inserted] = clients_.emplace(client_fd, std::move(client));
                 if (!inserted) {
                     throw std::runtime_error("accepted socket descriptor is already tracked");
@@ -317,6 +492,9 @@ class TcpEchoServer {
     }
 
     void handle_receive(Client& client, int result) {
+        if (result < 0) {
+            std::cerr << "io_uring receive failed: " << std::strerror(-result) << '\n';
+        }
         if (result <= 0) {
             close_client(client.fd.get());
             return;
@@ -328,6 +506,9 @@ class TcpEchoServer {
     }
 
     void handle_send(Client& client, int result) {
+        if (result < 0) {
+            std::cerr << "io_uring send failed: " << std::strerror(-result) << '\n';
+        }
         if (result <= 0) {
             close_client(client.fd.get());
             return;
@@ -342,7 +523,23 @@ class TcpEchoServer {
     }
 
     void close_client(int fd) {
+        const auto client = clients_.find(fd);
+        if (client == clients_.end()) {
+            return;
+        }
+        const auto resource_slot = client->second->resource_slot;
+        if (config_.io_uring.fixed_files) {
+            // Ensure the peer sees closure before the ring drops its registered reference.
+            if (shutdown(client->second->fd.get(), SHUT_RDWR) < 0 && errno != ENOTCONN &&
+                errno != EINVAL) {
+                std::cerr << "shutdown client connection failed: " << std::strerror(errno) << '\n';
+            }
+            update_fixed_file(resource_slot, -1);
+        }
         clients_.erase(fd);
+        if (config_.io_uring.fixed_buffers || config_.io_uring.fixed_files) {
+            free_client_slots_.push_back(resource_slot);
+        }
     }
 
     const config::ExperimentConfig& config_;
@@ -351,6 +548,9 @@ class TcpEchoServer {
     FileDescriptor listener_;
     Operation accept_{OperationKind::accept};
     std::unordered_map<int, std::unique_ptr<Client>> clients_;
+    std::vector<char> fixed_buffer_storage_;
+    std::vector<std::uint32_t> free_client_slots_;
+    std::size_t queued_entries_{0};
     std::uint16_t bound_port_{0};
 };
 

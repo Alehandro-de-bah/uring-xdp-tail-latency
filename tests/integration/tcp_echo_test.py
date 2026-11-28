@@ -48,6 +48,66 @@ def wait_until_listening(process, port):
     raise RuntimeError("server did not start listening within 5 seconds")
 
 
+def verify_fixed_resource_mode(executable):
+    port = reserve_port()
+    process = subprocess.Popen(
+        [
+            executable,
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--queue-depth",
+            "64",
+            "--batch-size",
+            "4",
+            "--max-connections",
+            "8",
+            "--buffer-size",
+            "4096",
+            "--fixed-buffers",
+            "--fixed-files",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        readiness_connection = wait_until_listening(process, port)
+        readiness_connection.close()
+        payloads = [b"fixed buffer", b"fixed file", b"concurrent fixed resources"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(payloads)) as executor:
+            results = list(executor.map(lambda data: exchange(port, data), payloads))
+        if results != payloads:
+            raise AssertionError("fixed resource mode did not echo all requests")
+
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=5)
+        if process.returncode != 0:
+            raise RuntimeError(f"fixed-resource server exited with {process.returncode}:\n{output}")
+    except Exception:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+        try:
+            output, _ = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+        if output:
+            print(output, file=sys.stderr, end="")
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
 def main():
     executable = sys.argv[1]
     port = reserve_port()
@@ -61,6 +121,8 @@ def main():
             str(port),
             "--queue-depth",
             "64",
+            "--batch-size",
+            "4",
             "--max-connections",
             "8",
         ],
@@ -124,6 +186,7 @@ def main():
         output, _ = process.communicate(timeout=5)
         if process.returncode != 0:
             raise RuntimeError(f"server exited with {process.returncode}:\n{output}")
+        verify_fixed_resource_mode(executable)
     except Exception:
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
