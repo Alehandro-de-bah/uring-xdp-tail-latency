@@ -17,6 +17,27 @@ struct IoUringConfig {
 
 enum class ServerProtocol { echo, http };
 
+enum class XdpAttachMode { generic, native };
+enum class XdpAction { pass, drop };
+
+struct XdpPortRule {
+    std::uint16_t port{};
+    XdpAction action{XdpAction::pass};
+};
+
+struct XdpIpRule {
+    std::string address;
+    XdpAction action{XdpAction::pass};
+};
+
+struct XdpConfig {
+    bool enabled{false};
+    std::string interface_name;
+    XdpAttachMode attach_mode{XdpAttachMode::generic};
+    std::vector<XdpPortRule> port_rules;
+    std::vector<XdpIpRule> ip_rules;
+};
+
 struct ServerConfig {
     std::string bind_address{"127.0.0.1"};
     std::uint16_t port{9000};
@@ -29,6 +50,7 @@ struct ServerConfig {
 struct ExperimentConfig {
     IoUringConfig io_uring{};
     ServerConfig server{};
+    XdpConfig xdp{};
     std::uint32_t warmup_seconds{2};
     std::uint32_t measurement_seconds{10};
 
