@@ -10,6 +10,7 @@ include(CTest)
 
 add_library(latency_core
     src/config/experiment_config.cpp
+    src/http/http_request_parser.cpp
 )
 add_library(latency::core ALIAS latency_core)
 
@@ -18,6 +19,19 @@ target_include_directories(latency_core
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
 )
 target_compile_features(latency_core PUBLIC cxx_std_20)
+
+find_package(benchmark QUIET CONFIG)
+if(TARGET benchmark::benchmark)
+    add_executable(latency_microbenchmarks
+        benchmarks/component_benchmarks.cpp
+    )
+    target_link_libraries(latency_microbenchmarks
+        PRIVATE latency::core benchmark::benchmark
+    )
+    target_compile_features(latency_microbenchmarks PRIVATE cxx_std_20)
+else()
+    message(STATUS "Google Benchmark not found; latency_microbenchmarks target will not be built")
+endif()
 
 add_executable(latency_lab
     app/main.cpp
@@ -55,6 +69,9 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set(LATENCY_LAB_WARNING_TARGETS latency_core latency_lab)
+    if(TARGET latency_microbenchmarks)
+        list(APPEND LATENCY_LAB_WARNING_TARGETS latency_microbenchmarks)
+    endif()
     if(TARGET latency_benchmark)
         list(APPEND LATENCY_LAB_WARNING_TARGETS latency_benchmark)
     endif()
@@ -81,10 +98,16 @@ set(LATENCY_LAB_CXX_FILES
     app/main.cpp
     include/latency_lab/benchmark/tcp_benchmark.hpp
     include/latency_lab/config/experiment_config.hpp
+    include/latency_lab/benchmark/percentile.hpp
+    include/latency_lab/http/http_request_parser.hpp
     include/latency_lab/io/tcp_echo_server.hpp
+    benchmarks/component_benchmarks.cpp
     src/benchmark/tcp_benchmark.cpp
     src/config/experiment_config.cpp
+    src/http/http_request_parser.cpp
     src/io_uring/tcp_echo_server.cpp
+    tests/unit/http_request_parser_test.cpp
+    tests/unit/percentile_test.cpp
     tests/unit/tcp_benchmark_config_test.cpp
     tests/unit/experiment_config_test.cpp
 )
@@ -126,6 +149,38 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME experiment_config COMMAND experiment_config_test)
+
+    add_executable(percentile_test
+        tests/unit/percentile_test.cpp
+    )
+    target_link_libraries(percentile_test PRIVATE latency::core)
+    target_compile_features(percentile_test PRIVATE cxx_std_20)
+
+    add_executable(http_request_parser_test
+        tests/unit/http_request_parser_test.cpp
+    )
+    target_link_libraries(http_request_parser_test PRIVATE latency::core)
+    target_compile_features(http_request_parser_test PRIVATE cxx_std_20)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        foreach(target percentile_test http_request_parser_test)
+            target_compile_options(${target} PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+                -Wconversion
+                -Wsign-conversion
+                -Wshadow
+            )
+        endforeach()
+    elseif(MSVC)
+        foreach(target percentile_test http_request_parser_test)
+            target_compile_options(${target} PRIVATE /W4 /permissive-)
+        endforeach()
+    endif()
+
+    add_test(NAME percentile COMMAND percentile_test)
+    add_test(NAME http_request_parser COMMAND http_request_parser_test)
 
     if(TARGET latency_benchmark)
         add_executable(tcp_benchmark_config_test
