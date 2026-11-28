@@ -230,8 +230,41 @@ def verify_http_mode(executable):
                 process.wait()
 
 
+def verify_xdp_cli_validation(executable):
+    missing_interface = subprocess.run(
+        [executable, "serve", "--xdp"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    if missing_interface.returncode != 2 or "XDP requires a network interface name" not in (
+        missing_interface.stderr
+    ):
+        raise AssertionError("CLI should reject XDP without an interface")
+
+    duplicate_port = subprocess.run(
+        [
+            executable,
+            "serve",
+            "--xdp",
+            "--xdp-interface",
+            "eth0",
+            "--xdp-port",
+            "9000:pass",
+            "--xdp-port",
+            "9000:drop",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    if duplicate_port.returncode != 2 or "duplicate ports" not in duplicate_port.stderr:
+        raise AssertionError("CLI should reject duplicate XDP port rules")
+
+
 def main():
     executable = sys.argv[1]
+    verify_xdp_cli_validation(executable)
     port = reserve_port()
     process = subprocess.Popen(
         [

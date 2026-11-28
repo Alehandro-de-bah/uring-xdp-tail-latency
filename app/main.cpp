@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -32,6 +33,11 @@ void print_usage(std::ostream& output) {
            << "  --buffer-size N      Per-client buffer in bytes (default: 16384)\n"
            << "  --protocol NAME      Server protocol: echo or http (default: echo)\n"
            << "  --response-body-size N  HTTP response body size in bytes (default: 0)\n"
+           << "  --xdp                Enable the optional eBPF/XDP backend\n"
+           << "  --xdp-interface NAME Network interface for XDP\n"
+           << "  --xdp-mode MODE      XDP attach mode: generic or native (default: generic)\n"
+           << "  --xdp-port RULE      Port rule PORT:pass|drop; may be repeated\n"
+           << "  --xdp-ip RULE        IPv4 rule ADDRESS:pass|drop; may be repeated\n"
            << "\n"
            << "Usage: latency_lab bench [options]\n"
            << "Options:\n"
@@ -53,6 +59,27 @@ template <typename Integer> Integer parse_integer(std::string_view value, const 
     return result;
 }
 
+latency_lab::config::XdpAction parse_xdp_action(std::string_view value, const char* option) {
+    if (value == "pass") {
+        return latency_lab::config::XdpAction::pass;
+    }
+    if (value == "drop") {
+        return latency_lab::config::XdpAction::drop;
+    }
+    throw std::invalid_argument(std::string("invalid action for ") + option +
+                                "; expected pass or drop");
+}
+
+std::pair<std::string_view, latency_lab::config::XdpAction> parse_xdp_rule(std::string_view value,
+                                                                           const char* option) {
+    const auto separator = value.find(':');
+    if (separator == std::string_view::npos || separator == 0 || separator + 1 == value.size()) {
+        throw std::invalid_argument(std::string("invalid rule for ") + option +
+                                    "; expected VALUE:pass|drop");
+    }
+    return {value.substr(0, separator), parse_xdp_action(value.substr(separator + 1), option)};
+}
+
 latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
     latency_lab::config::ExperimentConfig config;
 
@@ -68,6 +95,10 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
         }
         if (option == "--fixed-files") {
             config.io_uring.fixed_files = true;
+            continue;
+        }
+        if (option == "--xdp") {
+            config.xdp.enabled = true;
             continue;
         }
 
@@ -107,6 +138,26 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
         } else if (option == "--response-body-size") {
             config.server.response_body_size =
                 parse_integer<std::uint32_t>(value, "--response-body-size");
+        } else if (option == "--xdp-interface") {
+            config.xdp.interface_name = value;
+        } else if (option == "--xdp-mode") {
+            if (value == "generic") {
+                config.xdp.attach_mode = latency_lab::config::XdpAttachMode::generic;
+            } else if (value == "native") {
+                config.xdp.attach_mode = latency_lab::config::XdpAttachMode::native;
+            } else {
+                throw std::invalid_argument("--xdp-mode must be either generic or native");
+            }
+        } else if (option == "--xdp-port") {
+            const auto [port_text, action] = parse_xdp_rule(value, "--xdp-port");
+            const auto port = parse_integer<std::uint32_t>(port_text, "--xdp-port");
+            if (port == 0 || port > UINT16_MAX) {
+                throw std::invalid_argument("--xdp-port must be between 1 and 65535");
+            }
+            config.xdp.port_rules.push_back({static_cast<std::uint16_t>(port), action});
+        } else if (option == "--xdp-ip") {
+            const auto [address, action] = parse_xdp_rule(value, "--xdp-ip");
+            config.xdp.ip_rules.push_back({std::string(address), action});
         } else {
             throw std::invalid_argument(std::string("unknown option: ") + std::string(option));
         }

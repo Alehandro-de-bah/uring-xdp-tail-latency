@@ -27,6 +27,13 @@ struct {
 } port_rules SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, __u32);
+    __type(value, __u32);
+} ip_rules SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, PACKET_COUNTER_COUNT);
     __type(key, __u32);
@@ -87,6 +94,14 @@ int xdp_port_filter(struct xdp_md *ctx) {
     __u32 available_ip_length = (__u32)(data_end - (void *)ipv4);
     if (ip_total_length > available_ip_length) {
         return finish_packet(XDP_ABORTED);
+    }
+
+    __u32 *ip_rule = bpf_map_lookup_elem(&ip_rules, &ipv4->daddr);
+    if (ip_rule != NULL) {
+        if (*ip_rule != XDP_PASS && *ip_rule != XDP_DROP) {
+            return finish_packet(XDP_ABORTED);
+        }
+        return finish_packet((int)*ip_rule);
     }
 
     if (ipv4->protocol != IPPROTO_TCP) {
