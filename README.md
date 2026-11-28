@@ -13,6 +13,7 @@
 ├── analysis/
 │   └── latency_analysis.ipynb            # анализ результатов и графики
 ├── docs/
+│   ├── architecture-and-parameters.md     # модель пути запроса и параметры эксперимента
 │   └── research-proposal.md              # обоснование и постановка исследования
 ├── include/latency_lab/benchmark/
 │   └── tcp_benchmark.hpp                 # интерфейс измерителя TCP RTT
@@ -38,6 +39,8 @@
 ```
 
 Echo-сервер — базовый транспортный стенд: один поток принимает и обрабатывает несколько TCP-соединений через completion queue `io_uring`, ограничивает число одновременных клиентов и завершает работу по SIGINT/SIGTERM. Он слушает только `127.0.0.1` по умолчанию. Сервер Linux-only; конфигурацию проекта можно собирать и на других платформах без io_uring backend.
+
+Целевая модель сетевого пути и пространство параметров экспериментов описаны в [docs/architecture-and-parameters.md](docs/architecture-and-parameters.md).
 
 ## Инструменты
 
