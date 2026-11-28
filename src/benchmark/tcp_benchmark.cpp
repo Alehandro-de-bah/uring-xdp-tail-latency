@@ -1,4 +1,5 @@
 #include "latency_lab/benchmark/tcp_benchmark.hpp"
+#include "latency_lab/benchmark/percentile.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -143,12 +144,6 @@ std::int64_t exchange(int fd, const std::vector<char>& payload, std::vector<char
     return std::chrono::duration_cast<Nanoseconds>(completed - started).count();
 }
 
-std::int64_t percentile(const std::vector<std::int64_t>& sorted_values, double fraction) {
-    const auto rank =
-        static_cast<std::size_t>(std::ceil(fraction * static_cast<double>(sorted_values.size())));
-    return sorted_values[std::max<std::size_t>(rank, 1) - 1];
-}
-
 std::uint64_t make_run_id() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::system_clock::now().time_since_epoch())
@@ -241,10 +236,13 @@ void run_tcp_benchmark(const TcpBenchmarkConfig& config) {
               << " s\n"
               << "Achieved throughput: " << throughput << " requests/s\n"
               << "Latency (us): P50="
-              << static_cast<double>(percentile(sorted_latencies, 0.50)) / 1000.0
-              << " P95=" << static_cast<double>(percentile(sorted_latencies, 0.95)) / 1000.0
-              << " P99=" << static_cast<double>(percentile(sorted_latencies, 0.99)) / 1000.0
-              << " P99.9=" << static_cast<double>(percentile(sorted_latencies, 0.999)) / 1000.0
+              << static_cast<double>(nearest_rank_percentile(sorted_latencies, 0.50)) / 1000.0
+              << " P95="
+              << static_cast<double>(nearest_rank_percentile(sorted_latencies, 0.95)) / 1000.0
+              << " P99="
+              << static_cast<double>(nearest_rank_percentile(sorted_latencies, 0.99)) / 1000.0
+              << " P99.9="
+              << static_cast<double>(nearest_rank_percentile(sorted_latencies, 0.999)) / 1000.0
               << "\nSamples saved to " << config.output_path << '\n';
 }
 
