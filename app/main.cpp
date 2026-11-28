@@ -23,6 +23,11 @@ void print_usage(std::ostream& output) {
            << "  --bind ADDRESS       IPv4 address to bind (default: 127.0.0.1)\n"
            << "  --port PORT          TCP port (default: 9000)\n"
            << "  --queue-depth N      io_uring queue depth (default: 256)\n"
+           << "  --batch-size N       SQEs to submit / CQEs to process per batch (default: 32)\n"
+           << "  --sqpoll             Enable the io_uring SQPOLL kernel thread\n"
+           << "  --sq-thread-idle N   SQPOLL idle time in milliseconds (default: 0)\n"
+           << "  --fixed-buffers      Register per-client buffers with io_uring\n"
+           << "  --fixed-files        Register listener and client files with io_uring\n"
            << "  --max-connections N  Maximum concurrent clients (default: 256)\n"
            << "  --buffer-size N      Per-client buffer in bytes (default: 16384)\n"
            << "\n"
@@ -51,6 +56,19 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
 
     for (int index = 2; index < argc; ++index) {
         const std::string_view option(argv[index]);
+        if (option == "--sqpoll") {
+            config.io_uring.sqpoll = true;
+            continue;
+        }
+        if (option == "--fixed-buffers") {
+            config.io_uring.fixed_buffers = true;
+            continue;
+        }
+        if (option == "--fixed-files") {
+            config.io_uring.fixed_files = true;
+            continue;
+        }
+
         if (index + 1 >= argc) {
             throw std::invalid_argument(std::string("missing value for ") + std::string(option));
         }
@@ -66,6 +84,11 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
             config.server.port = static_cast<std::uint16_t>(port);
         } else if (option == "--queue-depth") {
             config.io_uring.queue_depth = parse_integer<std::uint32_t>(value, "--queue-depth");
+        } else if (option == "--batch-size") {
+            config.io_uring.batch_size = parse_integer<std::uint32_t>(value, "--batch-size");
+        } else if (option == "--sq-thread-idle") {
+            config.io_uring.sq_thread_idle =
+                parse_integer<std::uint32_t>(value, "--sq-thread-idle");
         } else if (option == "--max-connections") {
             config.server.max_connections =
                 parse_integer<std::uint32_t>(value, "--max-connections");
