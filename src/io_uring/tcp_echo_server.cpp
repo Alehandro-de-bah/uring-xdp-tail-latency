@@ -131,7 +131,6 @@ class FileDescriptor {
 enum class OperationKind { accept, receive, send };
 
 using latency_lab::http::HttpParseStatus;
-using latency_lab::http::HttpRequest;
 using latency_lab::http::parse_http_request;
 
 struct Client;

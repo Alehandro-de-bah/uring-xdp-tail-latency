@@ -103,5 +103,45 @@ int main() {
         return fail("HTTP response body size should require HTTP protocol");
     }
 
+    auto enabled_xdp = ExperimentConfig{};
+    enabled_xdp.xdp.enabled = true;
+    enabled_xdp.xdp.interface_name = "eth0";
+    enabled_xdp.xdp.attach_mode = latency_lab::config::XdpAttachMode::native;
+    enabled_xdp.xdp.port_rules.push_back({9000, latency_lab::config::XdpAction::pass});
+    enabled_xdp.xdp.ip_rules.push_back({"192.0.2.10", latency_lab::config::XdpAction::drop});
+    if (!enabled_xdp.validate().empty()) {
+        return fail("valid XDP interface and filter rules should be accepted");
+    }
+
+    auto xdp_without_interface = ExperimentConfig{};
+    xdp_without_interface.xdp.enabled = true;
+    if (xdp_without_interface.validate().empty()) {
+        return fail("enabled XDP without an interface should be rejected");
+    }
+
+    auto xdp_invalid_port = enabled_xdp;
+    xdp_invalid_port.xdp.port_rules.front().port = 0;
+    if (xdp_invalid_port.validate().empty()) {
+        return fail("XDP port zero should be rejected");
+    }
+
+    auto xdp_invalid_ip = enabled_xdp;
+    xdp_invalid_ip.xdp.ip_rules.front().address = "192.0.2.256";
+    if (xdp_invalid_ip.validate().empty()) {
+        return fail("invalid XDP IPv4 addresses should be rejected");
+    }
+
+    auto xdp_duplicate_port = enabled_xdp;
+    xdp_duplicate_port.xdp.port_rules.push_back({9000, latency_lab::config::XdpAction::drop});
+    if (xdp_duplicate_port.validate().empty()) {
+        return fail("duplicate XDP port rules should be rejected");
+    }
+
+    auto xdp_rules_without_enable = ExperimentConfig{};
+    xdp_rules_without_enable.xdp.port_rules.push_back({9000, latency_lab::config::XdpAction::pass});
+    if (xdp_rules_without_enable.validate().empty()) {
+        return fail("XDP rules without enabling XDP should be rejected");
+    }
+
     return 0;
 }
