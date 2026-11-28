@@ -1,6 +1,10 @@
 #include "latency_lab/io/tcp_echo_server.hpp"
 #include "latency_lab/http/http_request_parser.hpp"
 
+#ifdef LATENCY_LAB_HAS_XDP
+#include "latency_lab/xdp/xdp_attachment.hpp"
+#endif
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -21,6 +25,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -218,6 +223,12 @@ class TcpEchoServer {
 
     void run() {
         SignalHandlers signal_handlers(config_.io_uring.fixed_buffers);
+#ifdef LATENCY_LAB_HAS_XDP
+        std::optional<xdp::XdpAttachment> xdp_attachment;
+        if (config_.xdp.enabled) {
+            xdp_attachment.emplace(config_.xdp);
+        }
+#endif
         std::vector<io_uring_cqe*> completions(config_.io_uring.batch_size);
         submit_accept();
 
@@ -225,6 +236,15 @@ class TcpEchoServer {
                   << " (io_uring queue depth " << config_.io_uring.queue_depth << ")\n"
                   << "Press Ctrl-C to stop.\n"
                   << std::flush;
+#ifdef LATENCY_LAB_HAS_XDP
+        if (xdp_attachment.has_value()) {
+            std::cout << "XDP attached to " << config_.xdp.interface_name << " in "
+                      << (config_.xdp.attach_mode == config::XdpAttachMode::generic ? "generic"
+                                                                                    : "native")
+                      << " mode.\n"
+                      << std::flush;
+        }
+#endif
 
         while (stop_requested == 0) {
             submit_pending();
@@ -260,6 +280,13 @@ class TcpEchoServer {
             }
             io_uring_cq_advance(&ring_, completion_count);
         }
+
+#ifdef LATENCY_LAB_HAS_XDP
+        if (xdp_attachment.has_value()) {
+            xdp_attachment->print_counters();
+            xdp_attachment->detach();
+        }
+#endif
     }
 
   private:
@@ -647,6 +674,11 @@ class TcpEchoServer {
 } // namespace
 
 void run_tcp_echo_server(const config::ExperimentConfig& config) {
+#ifndef LATENCY_LAB_HAS_XDP
+    if (config.xdp.enabled) {
+        throw std::runtime_error("this build does not include the optional XDP backend");
+    }
+#endif
     TcpEchoServer server(config);
     server.run();
 }
