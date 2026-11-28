@@ -82,5 +82,26 @@ int main() {
         return fail("server buffer size greater than 1 MiB should be rejected");
     }
 
+    auto invalid_http_buffer = ExperimentConfig{};
+    invalid_http_buffer.server.protocol = latency_lab::config::ServerProtocol::http;
+    invalid_http_buffer.server.buffer_size = 127;
+    if (invalid_http_buffer.validate().empty()) {
+        return fail("HTTP mode should reject buffers smaller than the response header");
+    }
+
+    auto oversized_http_body = ExperimentConfig{};
+    oversized_http_body.server.protocol = latency_lab::config::ServerProtocol::http;
+    oversized_http_body.server.buffer_size = 128;
+    oversized_http_body.server.response_body_size = 1;
+    if (oversized_http_body.validate().empty()) {
+        return fail("HTTP response body should fit in the per-client buffer");
+    }
+
+    auto body_without_http = ExperimentConfig{};
+    body_without_http.server.response_body_size = 1;
+    if (body_without_http.validate().empty()) {
+        return fail("HTTP response body size should require HTTP protocol");
+    }
+
     return 0;
 }
