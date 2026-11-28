@@ -44,6 +44,17 @@ std::vector<std::string> ExperimentConfig::validate() const {
         errors.emplace_back("server buffer size must be between 1 byte and 1 MiB");
     }
 
+    if (server.protocol == ServerProtocol::http) {
+        constexpr std::uint32_t minimum_http_buffer_size = 128;
+        if (server.buffer_size < minimum_http_buffer_size) {
+            errors.emplace_back("HTTP mode requires a buffer size of at least 128 bytes");
+        } else if (server.response_body_size > server.buffer_size - minimum_http_buffer_size) {
+            errors.emplace_back("HTTP response body must fit in the server buffer");
+        }
+    } else if (server.response_body_size != 0) {
+        errors.emplace_back("HTTP response body size requires HTTP protocol");
+    }
+
     return errors;
 }
 

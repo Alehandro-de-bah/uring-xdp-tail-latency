@@ -15,11 +15,15 @@ struct IoUringConfig {
     bool fixed_files{false};
 };
 
+enum class ServerProtocol { echo, http };
+
 struct ServerConfig {
     std::string bind_address{"127.0.0.1"};
     std::uint16_t port{9000};
     std::uint32_t max_connections{256};
     std::uint32_t buffer_size{16 * 1024};
+    ServerProtocol protocol{ServerProtocol::echo};
+    std::uint32_t response_body_size{0};
 };
 
 struct ExperimentConfig {
