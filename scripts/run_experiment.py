@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -96,7 +97,8 @@ def convert_spectrum(raw_path: Path, csv_path: Path, run_id: str, payload_bytes:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "build/latency_lab")
-    parser.add_argument("--wrk2", default="wrk")
+    parser.add_argument("--wrk2", default="wrk2",
+                        help="wrk2 executable name or path (default: wrk2)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9000)
@@ -142,6 +144,11 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if not args.binary.is_file():
         raise FileNotFoundError(f"latency_lab binary not found: {args.binary}")
+    wrk2_path = shutil.which(args.wrk2)
+    if wrk2_path is None:
+        raise FileNotFoundError(
+            f"wrk2 executable not found: {args.wrk2!r}; install wrk2 or pass --wrk2 /path/to/wrk2"
+        )
     if args.xdp_interface and os.geteuid() != 0:
         raise PermissionError("XDP attach needs privileges; run the experiment with sudo")
 
@@ -174,7 +181,7 @@ def main() -> int:
             server = subprocess.Popen(server_cmd, stdout=log, stderr=subprocess.STDOUT, text=True)
             wait_for_server(args.bind, args.port, server)
             url = f"http://{args.host}:{args.port}/"
-            common = [args.wrk2, "-t", str(args.threads), "-c", str(args.connections),
+            common = [wrk2_path, "-t", str(args.threads), "-c", str(args.connections),
                       "-R", str(args.rps)]
             if args.warmup_seconds:
                 subprocess.run([*common, "-d", f"{args.warmup_seconds}s", url], check=True,
