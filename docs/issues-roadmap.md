@@ -24,12 +24,12 @@
 - **Зависимости:** `#1`
 - **Связь с исследованием:** Задачи 3, 5.
 - **Описание:**
-  В `ExperimentConfig` уже есть поле `io_uring.batch_size`, но `src/io_uring/tcp_echo_server.cpp` пока вызывает `io_uring_submit` на каждую операцию и не поддерживает `IORING_SETUP_SQPOLL`, `register_buffers` и `register_files`.
+  Расширить `TcpEchoServer` пакетной обработкой SQE/CQE, опциональным `IORING_SETUP_SQPOLL` и регистрацией фиксированных буферов и файлов.
 - **План работ:**
-  - [ ] Задействовать `batch_size` при постановке/обработке SQE/CQE в `TcpEchoServer`.
-  - [ ] Добавить в `IoUringConfig` и CLI опции `--sqpoll`, `--sq-thread-idle`, `--fixed-buffers`.
-  - [ ] Обновить `ExperimentConfig::validate()` и unit-тесты в `tests/unit/experiment_config_test.cpp`.
-  - [ ] Проверить отсутствие регрессий в `tcp_echo_test.py`.
+  - [x] Задействовать `batch_size` при постановке/обработке SQE/CQE в `TcpEchoServer`.
+  - [x] Добавить в `IoUringConfig` и CLI опции `--sqpoll`, `--sq-thread-idle`, `--fixed-buffers`, `--fixed-files`.
+  - [x] Обновить `ExperimentConfig::validate()` и unit-тесты в `tests/unit/experiment_config_test.cpp`.
+  - [x] Проверить отсутствие регрессий в `tcp_echo_test.py`.
 - **Критерии приёмки:**
   - Сервер запускается в обычном режиме и в режиме `SQPOLL`/батчинга, unit- и интеграционные тесты проходят.
 
