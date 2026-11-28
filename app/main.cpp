@@ -30,6 +30,8 @@ void print_usage(std::ostream& output) {
            << "  --fixed-files        Register listener and client files with io_uring\n"
            << "  --max-connections N  Maximum concurrent clients (default: 256)\n"
            << "  --buffer-size N      Per-client buffer in bytes (default: 16384)\n"
+           << "  --protocol NAME      Server protocol: echo or http (default: echo)\n"
+           << "  --response-body-size N  HTTP response body size in bytes (default: 0)\n"
            << "\n"
            << "Usage: latency_lab bench [options]\n"
            << "Options:\n"
@@ -94,6 +96,17 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
                 parse_integer<std::uint32_t>(value, "--max-connections");
         } else if (option == "--buffer-size") {
             config.server.buffer_size = parse_integer<std::uint32_t>(value, "--buffer-size");
+        } else if (option == "--protocol") {
+            if (value == "echo") {
+                config.server.protocol = latency_lab::config::ServerProtocol::echo;
+            } else if (value == "http") {
+                config.server.protocol = latency_lab::config::ServerProtocol::http;
+            } else {
+                throw std::invalid_argument("--protocol must be either echo or http");
+            }
+        } else if (option == "--response-body-size") {
+            config.server.response_body_size =
+                parse_integer<std::uint32_t>(value, "--response-body-size");
         } else {
             throw std::invalid_argument(std::string("unknown option: ") + std::string(option));
         }

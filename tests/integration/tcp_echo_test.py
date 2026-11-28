@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import csv
+import http.client
 import signal
 import socket
 import subprocess
@@ -108,6 +109,127 @@ def verify_fixed_resource_mode(executable):
                 process.wait()
 
 
+def http_request(port, path):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read()
+        if response.status != 200 or body != b"x" * 8 or response.will_close:
+            raise AssertionError(f"unexpected HTTP response for {path}: {response.status}, {body!r}")
+        return body
+    finally:
+        connection.close()
+
+
+def receive_http_response(connection):
+    headers = bytearray()
+    while not headers.endswith(b"\r\n\r\n"):
+        chunk = connection.recv(1)
+        if not chunk:
+            raise AssertionError("server closed the connection before completing HTTP headers")
+        headers.extend(chunk)
+
+    header_lines = headers.decode("ascii").split("\r\n")
+    content_length = next(
+        int(line.split(":", 1)[1])
+        for line in header_lines
+        if line.lower().startswith("content-length:")
+    )
+    body = bytearray()
+    while len(body) < content_length:
+        chunk = connection.recv(content_length - len(body))
+        if not chunk:
+            raise AssertionError("server closed the connection before completing HTTP body")
+        body.extend(chunk)
+    return header_lines[0], bytes(body)
+
+
+def verify_http_mode(executable):
+    port = reserve_port()
+    process = subprocess.Popen(
+        [
+            executable,
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--queue-depth",
+            "64",
+            "--batch-size",
+            "4",
+            "--max-connections",
+            "8",
+            "--protocol",
+            "http",
+            "--response-body-size",
+            "8",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        readiness_connection = wait_until_listening(process, port)
+        readiness_connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            for path in ("/first", "/second"):
+                connection.request("POST", path, body=b"request body")
+                response = connection.getresponse()
+                body = response.read()
+                if response.status != 200 or body != b"x" * 8 or response.will_close:
+                    raise AssertionError(
+                        f"unexpected keep-alive HTTP response: {response.status}, {body!r}"
+                    )
+        finally:
+            connection.close()
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+            connection.settimeout(3)
+            connection.sendall(
+                b"GET /pipeline-1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                b"GET /pipeline-2 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            for _ in range(2):
+                status, body = receive_http_response(connection)
+                if status != "HTTP/1.1 200 OK" or body != b"x" * 8:
+                    raise AssertionError(f"unexpected pipelined HTTP response: {status}, {body!r}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(
+                executor.map(lambda index: http_request(port, f"/client-{index}"), range(4))
+            )
+        if results != [b"x" * 8] * 4:
+            raise AssertionError("HTTP server did not respond correctly to concurrent clients")
+
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=5)
+        if process.returncode != 0:
+            raise RuntimeError(f"HTTP server exited with {process.returncode}:\n{output}")
+    except Exception:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+        try:
+            output, _ = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+        if output:
+            print(output, file=sys.stderr, end="")
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
 def main():
     executable = sys.argv[1]
     port = reserve_port()
@@ -187,6 +309,7 @@ def main():
         if process.returncode != 0:
             raise RuntimeError(f"server exited with {process.returncode}:\n{output}")
         verify_fixed_resource_mode(executable)
+        verify_http_mode(executable)
     except Exception:
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)

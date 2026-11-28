@@ -12,14 +12,17 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
@@ -121,6 +124,139 @@ class FileDescriptor {
 
 enum class OperationKind { accept, receive, send };
 
+enum class HttpParseStatus { incomplete, complete, invalid };
+
+struct HttpRequest {
+    HttpParseStatus status{HttpParseStatus::incomplete};
+    std::size_t size{0};
+    bool close_connection{false};
+};
+
+char ascii_lower(char character) {
+    if (character >= 'A' && character <= 'Z') {
+        return static_cast<char>(character - 'A' + 'a');
+    }
+    return character;
+}
+
+bool equals_ignore_ascii_case(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (ascii_lower(left[index]) != ascii_lower(right[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view trim_http_whitespace(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+bool contains_http_token(std::string_view value, std::string_view token) {
+    while (!value.empty()) {
+        const auto separator = value.find(',');
+        const auto part = trim_http_whitespace(value.substr(0, separator));
+        if (equals_ignore_ascii_case(part, token)) {
+            return true;
+        }
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        value.remove_prefix(separator + 1);
+    }
+    return false;
+}
+
+HttpRequest parse_http_request(const char* buffer, std::size_t buffered_bytes,
+                               std::size_t buffer_capacity) {
+    const std::string_view input(buffer, buffered_bytes);
+    const auto headers_end = input.find("\r\n\r\n");
+    if (headers_end == std::string_view::npos) {
+        return {buffered_bytes == buffer_capacity ? HttpParseStatus::invalid
+                                                  : HttpParseStatus::incomplete};
+    }
+
+    const auto request_line_end = input.find("\r\n");
+    if (request_line_end == std::string_view::npos || request_line_end > headers_end) {
+        return {HttpParseStatus::invalid};
+    }
+
+    const auto request_line = input.substr(0, request_line_end);
+    const auto first_space = request_line.find(' ');
+    const auto second_space = first_space == std::string_view::npos
+                                  ? std::string_view::npos
+                                  : request_line.find(' ', first_space + 1);
+    if (first_space == 0 || first_space == std::string_view::npos ||
+        second_space == std::string_view::npos || second_space == first_space + 1 ||
+        second_space + 1 >= request_line.size()) {
+        return {HttpParseStatus::invalid};
+    }
+
+    const auto version = request_line.substr(second_space + 1);
+    const bool is_http_10 = version == "HTTP/1.0";
+    if (!is_http_10 && version != "HTTP/1.1") {
+        return {HttpParseStatus::invalid};
+    }
+
+    bool has_content_length = false;
+    std::size_t content_length = 0;
+    bool connection_close = false;
+    bool connection_keep_alive = false;
+    std::size_t line_start = request_line_end + 2;
+    while (line_start < headers_end) {
+        const auto line_end = input.find("\r\n", line_start);
+        if (line_end == std::string_view::npos || line_end > headers_end) {
+            return {HttpParseStatus::invalid};
+        }
+        const auto line = input.substr(line_start, line_end - line_start);
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+            return {HttpParseStatus::invalid};
+        }
+
+        const auto name = line.substr(0, colon);
+        const auto value = trim_http_whitespace(line.substr(colon + 1));
+        if (equals_ignore_ascii_case(name, "content-length")) {
+            if (has_content_length || value.empty()) {
+                return {HttpParseStatus::invalid};
+            }
+            const auto [end, error] =
+                std::from_chars(value.data(), value.data() + value.size(), content_length);
+            if (error != std::errc{} || end != value.data() + value.size()) {
+                return {HttpParseStatus::invalid};
+            }
+            has_content_length = true;
+        } else if (equals_ignore_ascii_case(name, "transfer-encoding")) {
+            return {HttpParseStatus::invalid};
+        } else if (equals_ignore_ascii_case(name, "connection")) {
+            connection_close = connection_close || contains_http_token(value, "close");
+            connection_keep_alive =
+                connection_keep_alive || contains_http_token(value, "keep-alive");
+        }
+        line_start = line_end + 2;
+    }
+
+    const auto body_start = headers_end + 4;
+    if (content_length > buffer_capacity - body_start) {
+        return {HttpParseStatus::invalid};
+    }
+    const auto request_size = body_start + content_length;
+    if (buffered_bytes < request_size) {
+        return {HttpParseStatus::incomplete};
+    }
+    return {HttpParseStatus::complete, request_size,
+            connection_close || (is_http_10 && !connection_keep_alive)};
+}
+
 struct Client;
 
 struct Operation {
@@ -132,14 +268,15 @@ struct Operation {
 
 struct Client {
     Client(int socket, std::size_t client_buffer_size, std::uint32_t client_resource_slot,
-           char* registered_buffer)
+           char* registered_buffer, bool use_http_mode)
         : fd(socket), owned_buffer(registered_buffer == nullptr ? client_buffer_size : 0),
           buffer(registered_buffer == nullptr ? owned_buffer.data() : registered_buffer),
           buffer_size(client_buffer_size),
           buffer_index(static_cast<std::uint16_t>(client_resource_slot)),
           fixed_file_index(static_cast<int>(client_resource_slot + 1U)),
-          resource_slot(client_resource_slot), receive{OperationKind::receive, this},
-          send{OperationKind::send, this} {}
+          resource_slot(client_resource_slot), http_mode(use_http_mode),
+          pending_buffer(use_http_mode ? client_buffer_size : 0),
+          receive{OperationKind::receive, this}, send{OperationKind::send, this} {}
 
     FileDescriptor fd;
     std::vector<char> owned_buffer;
@@ -148,6 +285,11 @@ struct Client {
     std::uint16_t buffer_index;
     int fixed_file_index;
     std::uint32_t resource_slot;
+    bool http_mode;
+    std::vector<char> pending_buffer;
+    std::size_t buffered_bytes{0};
+    std::size_t pending_bytes{0};
+    bool close_after_send{false};
     std::size_t bytes_to_send{0};
     std::size_t bytes_sent{0};
     Operation receive;
@@ -401,14 +543,15 @@ class TcpEchoServer {
     }
 
     void submit_receive(Client& client) {
+        const auto receive_offset = client.http_mode ? client.buffered_bytes : 0;
+        const auto receive_size = client.buffer_size - receive_offset;
         auto* entry = get_submission_entry();
         const int fd = config_.io_uring.fixed_files ? client.fixed_file_index : client.fd.get();
         if (config_.io_uring.fixed_buffers) {
-            io_uring_prep_read_fixed(entry, fd, client.buffer,
-                                     static_cast<unsigned>(client.buffer_size), 0,
-                                     client.buffer_index);
+            io_uring_prep_read_fixed(entry, fd, client.buffer + receive_offset,
+                                     static_cast<unsigned>(receive_size), 0, client.buffer_index);
         } else {
-            io_uring_prep_recv(entry, fd, client.buffer, client.buffer_size, 0);
+            io_uring_prep_recv(entry, fd, client.buffer + receive_offset, receive_size, 0);
         }
         if (config_.io_uring.fixed_files) {
             io_uring_sqe_set_flags(entry, IOSQE_FIXED_FILE);
@@ -468,9 +611,9 @@ class TcpEchoServer {
                         static_cast<std::size_t>(resource_slot) * config_.server.buffer_size;
                     registered_buffer = fixed_buffer_storage_.data() + buffer_offset;
                 }
-                auto client =
-                    std::make_unique<Client>(accepted_socket.release(), config_.server.buffer_size,
-                                             resource_slot, registered_buffer);
+                auto client = std::make_unique<Client>(
+                    accepted_socket.release(), config_.server.buffer_size, resource_slot,
+                    registered_buffer, config_.server.protocol == config::ServerProtocol::http);
                 if (config_.io_uring.fixed_files) {
                     update_fixed_file(resource_slot, client_fd);
                 }
@@ -500,7 +643,67 @@ class TcpEchoServer {
             return;
         }
 
+        if (client.http_mode) {
+            client.buffered_bytes += static_cast<std::size_t>(result);
+            process_http_buffer(client);
+            return;
+        }
+
         client.bytes_to_send = static_cast<std::size_t>(result);
+        client.bytes_sent = 0;
+        submit_send(client);
+    }
+
+    void process_http_buffer(Client& client) {
+        const auto request =
+            parse_http_request(client.buffer, client.buffered_bytes, client.buffer_size);
+        if (request.status == HttpParseStatus::incomplete) {
+            submit_receive(client);
+            return;
+        }
+        if (request.status == HttpParseStatus::invalid) {
+            std::cerr << "invalid or oversized HTTP request; closing client connection\n";
+            close_client(client.fd.get());
+            return;
+        }
+
+        const auto extra_bytes = client.buffered_bytes - request.size;
+        client.pending_bytes = request.close_connection ? 0 : extra_bytes;
+        if (client.pending_bytes > 0) {
+            std::memcpy(client.pending_buffer.data(), client.buffer + request.size,
+                        client.pending_bytes);
+        }
+        client.close_after_send = request.close_connection;
+
+        char* output = client.buffer;
+        std::size_t response_size = 0;
+        const auto append = [&](std::string_view value) {
+            if (value.size() > client.buffer_size - response_size) {
+                throw std::runtime_error("HTTP response does not fit in the client buffer");
+            }
+            std::memcpy(output + response_size, value.data(), value.size());
+            response_size += value.size();
+        };
+        append("HTTP/1.1 200 OK\r\nContent-Length: ");
+        char content_length[std::numeric_limits<std::uint32_t>::digits10 + 2]{};
+        const auto [end, error] =
+            std::to_chars(content_length, content_length + sizeof(content_length),
+                          config_.server.response_body_size);
+        if (error != std::errc{}) {
+            throw std::runtime_error("could not format HTTP response content length");
+        }
+        append(std::string_view(content_length, static_cast<std::size_t>(end - content_length)));
+        append("\r\nContent-Type: text/plain\r\nConnection: ");
+        append(request.close_connection ? "close\r\n\r\n" : "keep-alive\r\n\r\n");
+        const auto response_body_size = static_cast<std::size_t>(config_.server.response_body_size);
+        if (response_body_size > client.buffer_size - response_size) {
+            throw std::runtime_error("HTTP response body does not fit in the client buffer");
+        }
+        std::memset(output + response_size, 'x', response_body_size);
+        response_size += response_body_size;
+
+        client.buffered_bytes = 0;
+        client.bytes_to_send = response_size;
         client.bytes_sent = 0;
         submit_send(client);
     }
@@ -518,6 +721,21 @@ class TcpEchoServer {
         if (client.bytes_sent < client.bytes_to_send) {
             submit_send(client);
             return;
+        }
+
+        if (client.http_mode) {
+            if (client.close_after_send) {
+                close_client(client.fd.get());
+                return;
+            }
+            if (client.pending_bytes > 0) {
+                std::memcpy(client.buffer, client.pending_buffer.data(), client.pending_bytes);
+                client.buffered_bytes = client.pending_bytes;
+                client.pending_bytes = 0;
+                process_http_buffer(client);
+                return;
+            }
+            client.buffered_bytes = 0;
         }
         submit_receive(client);
     }
