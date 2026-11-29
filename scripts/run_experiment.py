@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -16,9 +17,17 @@ import sys
 import time
 from datetime import datetime, timezone
 
+if __package__:
+    from .experiment_telemetry import ProcTelemetrySampler, collect_environment
+else:
+    from experiment_telemetry import ProcTelemetrySampler, collect_environment
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPECTRUM = re.compile(r"^\s*([0-9.]+)\s+([0-9.]+)\s+(\d+)\s+[0-9.]+\s*$")
+XDP_COUNTERS = re.compile(
+    r"XDP counters: passed=(\d+) dropped=(\d+) aborted=(\d+)"
+)
 
 
 def reject_windows_filesystem(path: Path) -> None:
@@ -94,6 +103,38 @@ def convert_spectrum(raw_path: Path, csv_path: Path, run_id: str, payload_bytes:
     return sequence
 
 
+def read_xdp_counters(server_log: Path) -> dict[str, int]:
+    with server_log.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            match = XDP_COUNTERS.search(line)
+            if match:
+                passed, dropped, aborted = (int(value) for value in match.groups())
+                return {"passed": passed, "dropped": dropped, "aborted": aborted}
+    raise ValueError(f"server log does not contain final XDP counters: {server_log}")
+
+
+def stop_process(process: subprocess.Popen[str] | None, signum: int, timeout: int,
+                 name: str) -> str | None:
+    if process is None or process.poll() is not None:
+        return None
+    process.send_signal(signum)
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        return f"{name} did not stop gracefully and was killed"
+    return None
+
+
+def write_metadata(path: Path, metadata: dict[str, object]) -> None:
+    temporary_path = path.with_name(path.name + ".tmp")
+    with temporary_path.open("w", encoding="utf-8") as output:
+        json.dump(metadata, output, indent=2, ensure_ascii=False)
+        output.write("\n")
+    temporary_path.replace(path)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "build/latency_lab")
@@ -124,6 +165,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--xdp-port", action="append", default=[])
     parser.add_argument("--xdp-ip", action="append", default=[])
     parser.add_argument("--response-body-size", type=int, default=64)
+    parser.add_argument("--perf-stat", action="store_true",
+                        help="collect perf stat counters for the server process")
+    parser.add_argument("--bpftrace", type=Path, metavar="SCRIPT",
+                        help="run a bpftrace script during the measurement interval")
     return parser.parse_args()
 
 
@@ -139,24 +184,81 @@ def main() -> int:
         raise ValueError("--sq-thread-idle requires --sqpoll")
     if (args.xdp_port or args.xdp_ip) and not args.xdp_interface:
         raise ValueError("--xdp-port and --xdp-ip require --xdp-interface")
+    if sys.platform != "linux":
+        raise RuntimeError("open-loop experiments and system telemetry require Linux")
     reject_windows_filesystem(ROOT)
     reject_windows_filesystem(args.output_dir)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    if not args.binary.is_file():
-        raise FileNotFoundError(f"latency_lab binary not found: {args.binary}")
-    wrk2_path = shutil.which(args.wrk2)
-    if wrk2_path is None:
-        raise FileNotFoundError(
-            f"wrk2 executable not found: {args.wrk2!r}; install wrk2 or pass --wrk2 /path/to/wrk2"
-        )
-    if args.xdp_interface and os.geteuid() != 0:
-        raise PermissionError("XDP attach needs privileges; run the experiment with sudo")
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     stem = f"{args.run_name}-{stamp}"
     raw_path = args.output_dir / f"{stem}.wrk2.txt"
     csv_path = args.output_dir / f"{stem}.csv"
     server_log = args.output_dir / f"{stem}.server.log"
+    metadata_path = args.output_dir / f"{stem}.meta.json"
+    perf_path = args.output_dir / f"{stem}.perf.stat.txt"
+    perf_log = args.output_dir / f"{stem}.perf.log"
+    bpftrace_log = args.output_dir / f"{stem}.bpftrace.txt"
+    metadata: dict[str, object] = {
+        "schema_version": 1,
+        "run_id": stamp,
+        "run_name": args.run_name,
+        "status": "running",
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "environment": None,
+        "configuration": {
+            "load": {
+                "target_rps": args.rps,
+                "threads": args.threads,
+                "connections": args.connections,
+                "warmup_seconds": args.warmup_seconds,
+                "duration_seconds": args.duration_seconds,
+                "host": args.host,
+                "bind_address": args.bind,
+                "port": args.port,
+                "noise_rate_bps": args.noise_bps,
+                "noise_host": args.noise_host or args.host,
+                "noise_port": args.noise_port,
+            },
+            "server": {
+                "binary": str(args.binary.resolve()),
+                "protocol": "http",
+                "response_body_size": args.response_body_size,
+            },
+            "io_uring": {
+                "queue_depth": args.queue_depth,
+                "batch_size": args.batch_size,
+                "sqpoll": args.sqpoll,
+                "sq_thread_idle_ms": args.sq_thread_idle,
+                "fixed_buffers": args.fixed_buffers,
+                "fixed_files": args.fixed_files,
+            },
+            "xdp": {
+                "enabled": bool(args.xdp_interface),
+                "interface": args.xdp_interface,
+                "mode": args.xdp_mode if args.xdp_interface else None,
+                "port_rules": args.xdp_port,
+                "ip_rules": args.xdp_ip,
+            },
+        },
+        "phases": {},
+        "telemetry": {
+            "process_system": None,
+            "xdp_counters": {
+                "enabled": bool(args.xdp_interface),
+                "scope": "server_lifetime_including_startup_and_warmup",
+                "values": None,
+            },
+        },
+        "profiles": {},
+        "artifacts": {
+            "latency_csv": str(csv_path),
+            "wrk2_output": str(raw_path),
+            "server_log": str(server_log),
+            "metadata": str(metadata_path),
+        },
+    }
+
     server_cmd = [str(args.binary), "serve", "--bind", args.bind, "--port", str(args.port),
                   "--protocol", "http", "--response-body-size", str(args.response_body_size),
                   "--queue-depth", str(args.queue_depth), "--batch-size", str(args.batch_size)]
@@ -175,17 +277,94 @@ def main() -> int:
         for rule in args.xdp_ip:
             server_cmd += ["--xdp-ip", rule]
 
-    server = noise = None
+    metadata["configuration"]["server"]["command"] = server_cmd
+    metadata["profiles"] = {
+        "perf_stat": {
+            "enabled": args.perf_stat,
+            "output": str(perf_path) if args.perf_stat else None,
+            "log": str(perf_log) if args.perf_stat else None,
+        },
+        "bpftrace": {
+            "enabled": args.bpftrace is not None,
+            "script": str(args.bpftrace.resolve()) if args.bpftrace else None,
+            "output": str(bpftrace_log) if args.bpftrace else None,
+        },
+    }
+
+    server: subprocess.Popen[str] | None = None
+    noise: subprocess.Popen[str] | None = None
+    profile_processes: dict[str, subprocess.Popen[str]] = {}
+    sampler: ProcTelemetrySampler | None = None
+    failure: BaseException | None = None
+    cleanup_errors: list[str] = []
     try:
+        metadata["environment"] = collect_environment(args.host, args.xdp_interface)
+        if not args.binary.is_file():
+            raise FileNotFoundError(f"latency_lab binary not found: {args.binary}")
+        wrk2_path = shutil.which(args.wrk2)
+        if wrk2_path is None:
+            raise FileNotFoundError(
+                f"wrk2 executable not found: {args.wrk2!r}; install wrk2 or pass --wrk2 /path/to/wrk2"
+            )
+        perf_executable = shutil.which("perf") if args.perf_stat else None
+        if args.perf_stat and perf_executable is None:
+            raise FileNotFoundError("--perf-stat was requested but perf was not found in PATH")
+        bpftrace_executable = shutil.which("bpftrace") if args.bpftrace else None
+        if args.bpftrace and bpftrace_executable is None:
+            raise FileNotFoundError("--bpftrace was requested but bpftrace was not found in PATH")
+        if args.bpftrace and not args.bpftrace.is_file():
+            raise FileNotFoundError(f"bpftrace script not found: {args.bpftrace}")
+        if args.xdp_interface and os.geteuid() != 0:
+            raise PermissionError("XDP attach needs privileges; run the experiment with sudo")
+
         with server_log.open("w", encoding="utf-8") as log:
             server = subprocess.Popen(server_cmd, stdout=log, stderr=subprocess.STDOUT, text=True)
             wait_for_server(args.bind, args.port, server)
+            metadata["phases"]["server_ready_at_utc"] = datetime.now(timezone.utc).isoformat()
+            sampler = ProcTelemetrySampler(server.pid)
+            sampler.start()
             url = f"http://{args.host}:{args.port}/"
             common = [wrk2_path, "-t", str(args.threads), "-c", str(args.connections),
                       "-R", str(args.rps)]
             if args.warmup_seconds:
+                metadata["phases"]["warmup_started_at_utc"] = datetime.now(timezone.utc).isoformat()
                 subprocess.run([*common, "-d", f"{args.warmup_seconds}s", url], check=True,
                                stdout=subprocess.DEVNULL)
+                metadata["phases"]["warmup_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
+
+            if args.perf_stat:
+                with perf_log.open("w", encoding="utf-8") as log:
+                    profile_processes["perf_stat"] = subprocess.Popen(
+                        [
+                            perf_executable,
+                            "stat",
+                            "-p",
+                            str(server.pid),
+                            "-o",
+                            str(perf_path),
+                            "-e",
+                            "task-clock,context-switches,cpu-migrations,page-faults",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=log,
+                        text=True,
+                    )
+            if args.bpftrace:
+                with bpftrace_log.open("w", encoding="utf-8") as log:
+                    profile_processes["bpftrace"] = subprocess.Popen(
+                        [bpftrace_executable, str(args.bpftrace.resolve())],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+            if profile_processes:
+                time.sleep(0.2)
+                for name, process in profile_processes.items():
+                    if process.poll() is not None:
+                        raise RuntimeError(
+                            f"{name} exited before measurement started; see its profile log"
+                        )
+
             if args.noise_bps:
                 noise = subprocess.Popen([sys.executable, str(ROOT / "scripts/generate_background_noise.py"),
                                           "--host", args.noise_host or args.host,
@@ -194,32 +373,75 @@ def main() -> int:
                 time.sleep(0.1)
                 if noise.poll() is not None:
                     raise RuntimeError("background traffic generator failed to start")
+            metadata["phases"]["measurement_started_at_utc"] = datetime.now(timezone.utc).isoformat()
             with raw_path.open("w", encoding="utf-8") as raw:
                 subprocess.run([*common, "-d", f"{args.duration_seconds}s", "--latency", url], check=True,
                                stdout=raw, stderr=subprocess.STDOUT)
+            metadata["phases"]["measurement_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         run_id = stamp
         samples = convert_spectrum(raw_path, csv_path, run_id, args.response_body_size,
                                    args.rps, args.duration_seconds)
+        metadata["result"] = {
+            "csv_observations": samples,
+            "latency_source": "wrk2 detailed percentile spectrum; histogram bucket upper bounds",
+        }
         print(f"CSV: {csv_path} ({samples} weighted histogram observations)")
         print(f"wrk2 output: {raw_path}")
         print(f"Server log: {server_log}")
+    except BaseException as error:
+        failure = error
+        metadata["error"] = {"type": type(error).__name__, "message": str(error)}
     finally:
-        if noise is not None and noise.poll() is None:
-            noise.send_signal(signal.SIGTERM)
-            noise.wait(timeout=5)
-        if server is not None and server.poll() is None:
-            server.send_signal(signal.SIGTERM)
+        error = stop_process(noise, signal.SIGTERM, 5, "background traffic generator")
+        if error:
+            cleanup_errors.append(error)
+        for name, process in profile_processes.items():
+            profile_error = stop_process(process, signal.SIGINT, 10, name)
+            if profile_error:
+                cleanup_errors.append(profile_error)
+            return_code = process.poll()
+            metadata["profiles"][name]["exit_code"] = return_code
+            metadata["profiles"][name]["stopped_by_runner"] = True
+            if return_code not in (0, -signal.SIGINT, 128 + signal.SIGINT):
+                cleanup_errors.append(f"{name} exited with status {return_code}")
+        if sampler is not None:
             try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
+                metadata["telemetry"]["process_system"] = sampler.stop()
+            except RuntimeError as error:
+                cleanup_errors.append(str(error))
+        server_error = stop_process(server, signal.SIGTERM, 10, "latency_lab server")
+        if server_error:
+            cleanup_errors.append(server_error)
+        if args.xdp_interface:
+            try:
+                metadata["telemetry"]["xdp_counters"]["values"] = read_xdp_counters(server_log)
+            except (OSError, ValueError) as error:
+                metadata["telemetry"]["xdp_counters"]["error"] = str(error)
+                cleanup_errors.append(str(error))
+        metadata["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
+        if cleanup_errors:
+            metadata["cleanup_errors"] = cleanup_errors
+        metadata["status"] = "completed" if failure is None and not cleanup_errors else "failed"
+        metadata["artifacts"]["present"] = {
+            "latency_csv": csv_path.is_file(),
+            "wrk2_output": raw_path.is_file(),
+            "server_log": server_log.is_file(),
+            "perf_stat": perf_path.is_file() if args.perf_stat else False,
+            "bpftrace": bpftrace_log.is_file() if args.bpftrace else False,
+        }
+        write_metadata(metadata_path, metadata)
+
+    if failure is not None:
+        raise failure
+    if cleanup_errors:
+        raise RuntimeError(f"telemetry cleanup failed; details saved in {metadata_path}")
     return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.CalledProcessError,
+            PermissionError) as error:
         print(f"experiment failed: {error}", file=sys.stderr)
         raise SystemExit(1)

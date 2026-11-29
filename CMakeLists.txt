@@ -277,6 +277,17 @@ if(BUILD_TESTING)
                     "${PROJECT_SOURCE_DIR}/tests/integration/tcp_echo_test.py"
                     "$<TARGET_FILE:latency_lab>"
             )
+            add_test(
+                NAME experiment_telemetry
+                COMMAND Python3::Interpreter
+                    "${PROJECT_SOURCE_DIR}/tests/unit/test_experiment_telemetry.py"
+            )
+            add_test(
+                NAME experiment_runner_integration
+                COMMAND Python3::Interpreter
+                    "${PROJECT_SOURCE_DIR}/tests/integration/experiment_runner_test.py"
+                    "$<TARGET_FILE:latency_lab>"
+            )
         else()
             message(WARNING "Python 3 not found; TCP echo integration test will not be registered")
         endif()

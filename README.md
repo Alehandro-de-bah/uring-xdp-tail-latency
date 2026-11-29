@@ -14,7 +14,8 @@
 │   └── latency_analysis.ipynb            # анализ результатов и графики
 ├── scripts/
 │   ├── run_experiment.py                 # open-loop runner wrk2
-│   └── generate_background_noise.py      # rate-limited UDP noise
+│   ├── generate_background_noise.py      # rate-limited UDP noise
+│   └── experiment_telemetry.py           # Linux environment and resource telemetry
 ├── docs/
 │   ├── architecture-and-parameters.md     # модель пути запроса и параметры эксперимента
 │   └── research-proposal.md              # обоснование и постановка исследования
@@ -218,6 +219,34 @@ python3 scripts/run_experiment.py \
 восстанавливается по целевому RPS. Сохраняйте также исходный `*.wrk2.txt` для точных
 перцентилей и аудита. Runner блокирует запуск из `/mnt/c` и с обнаруживаемых Windows/shared
 файловых систем; сохраняйте артефакты на Linux-файловую систему.
+
+Для каждого прогона рядом с CSV создаётся `<run>.meta.json` со статусом запуска,
+версией ядра, типом среды (WSL2, VM, контейнер или bare metal), моделью CPU,
+сетевым интерфейсом и точной конфигурацией сервера, `io_uring` и XDP. Файл также
+содержит выборки CPU процесса и системы, context switches, число системных
+прерываний и память процесса. Сбор начинается после готовности сервера и охватывает
+прогрев и нагрузку; CPU процесса нормирован на одно логическое ядро и может
+превышать 100%. XDP-счётчики записываются при штатной остановке и охватывают срок
+жизни программы, включая готовность сервера и прогрев.
+
+Необязательный `--perf-stat` подключает `perf stat` к серверу на время замера,
+сохраняя результат в `*.perf.stat.txt`:
+
+```bash
+python3 scripts/run_experiment.py --rps 5000 --perf-stat
+```
+
+Для `bpftrace` передайте путь к пользовательскому скрипту; его вывод сохраняется в
+`*.bpftrace.txt`:
+
+```bash
+python3 scripts/run_experiment.py --rps 5000 --bpftrace scripts/my-profile.bt
+```
+
+Для `perf` и `bpftrace` нужны установленные утилиты и достаточные права ядра.
+Ошибка запуска запрошенного профиля отмечается как ошибка эксперимента и
+сохраняется в метаданных; JSON также содержит пути и наличие результирующих
+артефактов.
 
 ## Форматирование
 
