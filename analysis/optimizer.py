@@ -523,19 +523,144 @@ def analyze_series(
     }
 
 
+def analyze_holdout_series(
+    results_dir: Path,
+    matrix_path: Path,
+    max_process_cpu_percent: float,
+) -> dict[str, Any]:
+    plan = _load_plan(matrix_path)
+    if not math.isfinite(max_process_cpu_percent) or max_process_cpu_percent <= 0:
+        raise ValueError("maximum process CPU percent must be finite and positive")
+
+    profile_results = {}
+    total_excluded = 0
+    for profile, load in plan["loads"].items():
+        scenario_names = load.get("scenarios")
+        if (
+            not isinstance(scenario_names, list)
+            or len(scenario_names) != 2
+            or "baseline" not in scenario_names
+        ):
+            raise ValueError(
+                f"{profile}: holdout profile must select baseline and exactly one candidate"
+            )
+        selected, excluded = _selected_runs(results_dir, profile)
+        total_excluded += excluded
+        observations = [
+            _load_run(results_dir, run, plan, profile)
+            for run in selected
+        ]
+        expected_replicates = plan["replicates"]
+        for scenario_name in scenario_names:
+            count = sum(run["scenario"] == scenario_name for run in observations)
+            if count != expected_replicates:
+                raise ValueError(
+                    f"{profile}/{scenario_name}: expected {expected_replicates} valid "
+                    f"replicates, found {count}"
+                )
+        unexpected = {
+            run["scenario"] for run in observations
+        } - set(scenario_names)
+        if unexpected:
+            raise ValueError(
+                f"{profile}: manifest contains unexpected scenarios {sorted(unexpected)}"
+            )
+
+        scenario_summaries = {}
+        scenario_values = {}
+        for scenario_name in scenario_names:
+            runs = [run for run in observations if run["scenario"] == scenario_name]
+            p99_values_us = [run["p99_ns"] / 1000 for run in runs]
+            quartiles = statistics.quantiles(p99_values_us, n=4, method="inclusive")
+            scenario_values[scenario_name] = p99_values_us
+            scenario_summaries[scenario_name] = {
+                "replicates": len(runs),
+                "median_p99_us": statistics.median(p99_values_us),
+                "p99_iqr_us": quartiles[2] - quartiles[0],
+                "maximum_process_cpu_percent": max(
+                    run["process_cpu_percent"] for run in runs
+                ),
+                "minimum_throughput_rps": min(
+                    run["throughput_rps"] for run in runs
+                ),
+                "io_uring": runs[0]["io_uring"],
+                "xdp": runs[0]["xdp"],
+            }
+
+        candidate_name = next(name for name in scenario_names if name != "baseline")
+        baseline_values = scenario_values["baseline"]
+        candidate_values = scenario_values[candidate_name]
+        baseline_p99 = statistics.median(baseline_values)
+        candidate_p99 = statistics.median(candidate_values)
+        interval = _bootstrap_interval(
+            {"candidate": candidate_values, "baseline": baseline_values},
+            (("candidate", 1.0), ("baseline", -1.0)),
+            seed=2026112911 + len(profile_results),
+        )
+        minimum_throughput = load["rps"] * plan["minimum_throughput_fraction"]
+        candidate_summary = scenario_summaries[candidate_name]
+        constraints_met = (
+            candidate_summary["maximum_process_cpu_percent"] <= max_process_cpu_percent
+            and candidate_summary["minimum_throughput_rps"] >= minimum_throughput
+        )
+        if not constraints_met:
+            status = "constraints_not_met"
+        elif interval[1] < 0:
+            status = "confirmed_improvement"
+        elif interval[0] > 0:
+            status = "candidate_worse"
+        else:
+            status = "inconclusive"
+
+        profile_results[profile] = {
+            "target_rps": load["rps"],
+            "noise_bps": load["noise_bps"],
+            "minimum_throughput_rps": minimum_throughput,
+            "candidate_scenario": candidate_name,
+            "scenarios": scenario_summaries,
+            "candidate_minus_baseline_p99_us": candidate_p99 - baseline_p99,
+            "bootstrap_95_percent_interval_us": list(interval),
+            "max_process_cpu_percent": max_process_cpu_percent,
+            "constraints_met": constraints_met,
+            "status": status,
+        }
+
+    return {
+        "validation": "confirmed"
+        if all(result["status"] == "confirmed_improvement"
+               for result in profile_results.values())
+        else "not_confirmed",
+        "profiles": profile_results,
+        "excluded_manifest_attempts": total_excluded,
+        "method": (
+            "candidate and baseline were selected before these holdout runs; P99 "
+            "differences use bootstrap resampling of independent run-level estimates"
+        ),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results-dir", type=Path, required=True)
     parser.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
-    parser.add_argument("--profile", required=True)
+    analysis_mode = parser.add_mutually_exclusive_group(required=True)
+    analysis_mode.add_argument("--profile")
+    analysis_mode.add_argument("--validate-holdout", action="store_true")
     parser.add_argument("--max-process-cpu-percent", type=float, required=True)
     args = parser.parse_args()
-    result = analyze_series(
-        args.results_dir,
-        args.matrix,
-        args.profile,
-        args.max_process_cpu_percent,
-    )
+    if args.validate_holdout:
+        result = analyze_holdout_series(
+            args.results_dir,
+            args.matrix,
+            args.max_process_cpu_percent,
+        )
+    else:
+        result = analyze_series(
+            args.results_dir,
+            args.matrix,
+            args.profile,
+            args.max_process_cpu_percent,
+        )
     json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
