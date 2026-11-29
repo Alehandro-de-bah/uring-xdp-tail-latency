@@ -7,7 +7,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from analysis.optimizer import _nearest_rank, analyze_series
+from analysis.optimizer import _nearest_rank, analyze_holdout_series, analyze_series
 
 
 class OptimizerTests(unittest.TestCase):
@@ -139,6 +139,24 @@ class OptimizerTests(unittest.TestCase):
         )
         return results_dir, matrix_path
 
+    def write_holdout_series(self, root, *, candidate="joint", scenario_p99=None):
+        results_dir, matrix_path = self.write_series(
+            root,
+            scenario_p99=scenario_p99,
+        )
+        plan = json.loads(matrix_path.read_text(encoding="utf-8"))
+        plan["loads"]["moderate"]["scenarios"] = ["baseline", candidate]
+        matrix_path.write_text(json.dumps(plan), encoding="utf-8")
+        manifest_path = results_dir / "series-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entries"] = [
+            entry
+            for entry in manifest["entries"]
+            if entry["scenario"] in {"baseline", candidate}
+        ]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        return results_dir, matrix_path
+
     def test_p99_uses_nearest_rank_on_histogram_counts(self):
         histogram = Counter({1_000: 98, 2_000: 2})
 
@@ -203,6 +221,39 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(result["best_observed_candidate"]["scenario"], "io_uring-only")
             self.assertFalse(
                 result["best_observed_candidate"]["confidence_supported_improvement"]
+            )
+
+    def test_holdout_confirms_candidate_only_when_interval_is_below_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_holdout_series(Path(directory))
+
+            result = analyze_holdout_series(results_dir, matrix_path, 50.0)
+
+            self.assertEqual(result["validation"], "confirmed")
+            self.assertEqual(
+                result["profiles"]["moderate"]["status"],
+                "confirmed_improvement",
+            )
+
+    def test_holdout_marks_noisy_candidate_as_inconclusive(self):
+        noisy_p99 = {
+            "baseline": [10_000, 10_000],
+            "io_uring-only": [8_000, 8_000],
+            "xdp-only": [9_000, 9_000],
+            "joint": [5_000, 14_000],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_holdout_series(
+                Path(directory),
+                scenario_p99=noisy_p99,
+            )
+
+            result = analyze_holdout_series(results_dir, matrix_path, 50.0)
+
+            self.assertEqual(result["validation"], "not_confirmed")
+            self.assertEqual(
+                result["profiles"]["moderate"]["status"],
+                "inconclusive",
             )
 
     def test_rejects_an_incomplete_factorial_profile(self):
