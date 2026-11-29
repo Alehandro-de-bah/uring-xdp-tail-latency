@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Collect Linux environment and resource telemetry for an experiment run."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import platform
+import socket
+import statistics
+import struct
+import threading
+import time
+
+
+def _read_system_counters(proc_root: Path) -> dict[str, int]:
+    counters: dict[str, int] = {}
+    with (proc_root / "stat").open(encoding="utf-8") as source:
+        for line in source:
+            fields = line.split()
+            if not fields:
+                continue
+            if fields[0] == "cpu":
+                counters["cpu_total"] = sum(int(value) for value in fields[1:9])
+                counters["cpu_idle"] = int(fields[4]) + (
+                    int(fields[5]) if len(fields) > 5 else 0
+                )
+            elif fields[0] == "ctxt":
+                counters["context_switches"] = int(fields[1])
+            elif fields[0] == "intr":
+                counters["interrupts"] = int(fields[1])
+    required = {"cpu_total", "cpu_idle", "context_switches", "interrupts"}
+    missing = required - counters.keys()
+    if missing:
+        raise ValueError(f"/proc/stat is missing counters: {', '.join(sorted(missing))}")
+    return counters
+
+
+def _read_process_counters(pid: int, proc_root: Path) -> dict[str, int]:
+    process_root = proc_root / str(pid)
+    stat = (process_root / "stat").read_text(encoding="utf-8")
+    command_end = stat.rfind(")")
+    if command_end < 0:
+        raise ValueError(f"invalid /proc/{pid}/stat: missing command terminator")
+    fields = stat[command_end + 1 :].split()
+    if len(fields) < 22:
+        raise ValueError(f"invalid /proc/{pid}/stat: expected at least 22 fields after command")
+
+    status: dict[str, int] = {}
+    with (process_root / "status").open(encoding="utf-8") as source:
+        for line in source:
+            key, separator, value = line.partition(":")
+            if separator and key in {
+                "voluntary_ctxt_switches",
+                "nonvoluntary_ctxt_switches",
+            }:
+                status[key] = int(value.strip())
+    required = {"voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"}
+    missing = required - status.keys()
+    if missing:
+        raise ValueError(f"/proc/{pid}/status is missing counters: {', '.join(sorted(missing))}")
+
+    return {
+        "cpu_ticks": int(fields[11]) + int(fields[12]),
+        "virtual_memory_bytes": int(fields[20]),
+        "resident_memory_pages": int(fields[21]),
+        "voluntary_context_switches": status["voluntary_ctxt_switches"],
+        "involuntary_context_switches": status["nonvoluntary_ctxt_switches"],
+    }
+
+
+class ProcTelemetrySampler:
+    """Sample process and system counters while the experiment load is running."""
+
+    def __init__(self, pid: int, interval_seconds: float = 1.0, proc_root: Path = Path("/proc")):
+        if interval_seconds <= 0:
+            raise ValueError("telemetry sample interval must be positive")
+        self._pid = pid
+        self._interval = interval_seconds
+        self._proc_root = proc_root
+        self._previous = self._read_snapshot()
+        self._start_snapshot = self._previous
+        self._started = time.monotonic()
+        self._previous_time = self._started
+        self._samples: list[dict[str, int | float]] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._error: Exception | None = None
+        self._result: dict[str, object] | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            raise RuntimeError("telemetry sampler has already been started")
+        self._thread = threading.Thread(target=self._sample_loop, daemon=True)
+        self._thread.start()
+
+    def _read_snapshot(self) -> dict[str, dict[str, int]]:
+        return {
+            "system": _read_system_counters(self._proc_root),
+            "process": _read_process_counters(self._pid, self._proc_root),
+        }
+
+    def _sample_loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                self._record_sample()
+            except (OSError, ValueError) as error:
+                self._error = error
+                self._stop.set()
+                return
+
+    def _record_sample(self) -> None:
+        now = time.monotonic()
+        current = self._read_snapshot()
+        elapsed = now - self._previous_time
+        system_delta = current["system"]["cpu_total"] - self._previous["system"]["cpu_total"]
+        idle_delta = current["system"]["cpu_idle"] - self._previous["system"]["cpu_idle"]
+        process_ticks = current["process"]["cpu_ticks"] - self._previous["process"]["cpu_ticks"]
+        clock_ticks = os.sysconf("SC_CLK_TCK")
+        sample: dict[str, int | float] = {
+            "elapsed_seconds": now - self._started,
+            "process_cpu_percent": process_ticks / clock_ticks / elapsed * 100 if elapsed else 0.0,
+            "system_cpu_percent": (
+                max(0, system_delta - idle_delta) / system_delta * 100 if system_delta > 0 else 0.0
+            ),
+            "process_voluntary_context_switches": current["process"][
+                "voluntary_context_switches"
+            ],
+            "process_involuntary_context_switches": current["process"][
+                "involuntary_context_switches"
+            ],
+            "system_context_switches": current["system"]["context_switches"],
+            "system_interrupts": current["system"]["interrupts"],
+            "process_resident_memory_bytes": (
+                current["process"]["resident_memory_pages"] * os.sysconf("SC_PAGE_SIZE")
+            ),
+            "process_virtual_memory_bytes": current["process"]["virtual_memory_bytes"],
+        }
+        self._samples.append(sample)
+        self._previous = current
+        self._previous_time = now
+
+    def stop(self) -> dict[str, object]:
+        if self._thread is None:
+            raise RuntimeError("telemetry sampler has not been started")
+        if self._result is not None:
+            return self._result
+        self._stop.set()
+        self._thread.join()
+        if self._error is not None:
+            raise RuntimeError(f"failed to sample process/system telemetry: {self._error}") from (
+                self._error
+            )
+        self._record_sample()
+
+        last = self._samples[-1]
+        process_cpu = [float(sample["process_cpu_percent"]) for sample in self._samples]
+        system_cpu = [float(sample["system_cpu_percent"]) for sample in self._samples]
+        self._result = {
+            "scope": "server_ready_through_load_completion",
+            "sampling_interval_seconds": self._interval,
+            "sample_count": len(self._samples),
+            "duration_seconds": time.monotonic() - self._started,
+            "process_cpu_percent": {
+                "mean": statistics.fmean(process_cpu),
+                "max": max(process_cpu),
+                "normalization": "100 percent equals one logical CPU; values may exceed 100",
+            },
+            "system_cpu_percent": {
+                "mean": statistics.fmean(system_cpu),
+                "max": max(system_cpu),
+                "normalization": "percentage of total system CPU capacity",
+            },
+            "context_switches": {
+                "process_voluntary": last["process_voluntary_context_switches"]
+                - self._start_snapshot["process"]["voluntary_context_switches"],
+                "process_involuntary": last["process_involuntary_context_switches"]
+                - self._start_snapshot["process"]["involuntary_context_switches"],
+                "system": last["system_context_switches"]
+                - self._start_snapshot["system"]["context_switches"],
+            },
+            "system_interrupts": last["system_interrupts"]
+            - self._start_snapshot["system"]["interrupts"],
+            "process_resident_memory_bytes": {
+                "start": (
+                    self._start_snapshot["process"]["resident_memory_pages"]
+                    * os.sysconf("SC_PAGE_SIZE")
+                ),
+                "end": int(last["process_resident_memory_bytes"]),
+                "max_sampled": max(
+                    int(sample["process_resident_memory_bytes"]) for sample in self._samples
+                ),
+            },
+            "process_virtual_memory_bytes": {
+                "start": self._start_snapshot["process"]["virtual_memory_bytes"],
+                "end": int(last["process_virtual_memory_bytes"]),
+                "max_sampled": max(
+                    int(sample["process_virtual_memory_bytes"]) for sample in self._samples
+                ),
+            },
+            "samples": self._samples,
+        }
+        return self._result
+
+
+def _interface_ipv4(name: str) -> str | None:
+    request = struct.pack("256s", name.encode("utf-8")[:15])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        result = fcntl.ioctl(sock.fileno(), 0x8915, request)
+    return socket.inet_ntoa(result[20:24])
+
+
+def collect_environment(host: str, xdp_interface: str | None = None) -> dict[str, object]:
+    kernel_release = platform.release()
+    kernel_version = platform.version()
+    release_lower = kernel_release.lower()
+    dmi_values = []
+    for path in ("/sys/class/dmi/id/sys_vendor", "/sys/class/dmi/id/product_name"):
+        try:
+            dmi_values.append(Path(path).read_text(encoding="utf-8").strip())
+        except OSError:
+            continue
+    try:
+        cpu_info = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+    except OSError as error:
+        raise RuntimeError(f"cannot read CPU information from /proc/cpuinfo: {error}") from error
+    cpu_model = None
+    for line in cpu_info.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key.strip() in {"model name", "Hardware"}:
+            cpu_model = value.strip()
+            break
+    if cpu_model is None:
+        cpu_model = platform.processor() or None
+    cpuinfo_lower = cpu_info.lower()
+    dmi_lower = " ".join(dmi_values).lower()
+    cgroup = Path("/proc/1/cgroup")
+    try:
+        cgroup_text = cgroup.read_text(encoding="utf-8")
+    except OSError:
+        cgroup_text = ""
+    if "microsoft" in release_lower or "wsl" in release_lower:
+        environment = "WSL2"
+    elif Path("/.dockerenv").exists() or any(
+        marker in cgroup_text.lower() for marker in ("docker", "containerd", "kubepods")
+    ):
+        environment = "container"
+    elif "hypervisor" in cpuinfo_lower or any(
+        marker in dmi_lower for marker in ("virtual", "kvm", "vmware", "qemu", "hyper-v", "xen")
+    ):
+        environment = "VM"
+    else:
+        environment = "bare-metal"
+
+    selected_interface = xdp_interface
+    selection_method = "xdp_configuration" if xdp_interface else "route_to_load_generator"
+    local_address = None
+    interface_error = None
+    if not selected_interface:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((host, 9))
+                local_address = sock.getsockname()[0]
+            if local_address.startswith("127.") and "lo" in {
+                name for _, name in socket.if_nameindex()
+            }:
+                selected_interface = "lo"
+            else:
+                for _, name in socket.if_nameindex():
+                    if _interface_ipv4(name) == local_address:
+                        selected_interface = name
+                        break
+                if selected_interface is None:
+                    interface_error = f"no interface found for local address {local_address}"
+        except OSError as error:
+            interface_error = str(error)
+
+    interfaces = []
+    for _, name in socket.if_nameindex():
+        item: dict[str, object] = {"name": name}
+        try:
+            item["ipv4_address"] = _interface_ipv4(name)
+        except OSError as error:
+            item["ipv4_error"] = str(error)
+        mtu_path = Path("/sys/class/net") / name / "mtu"
+        try:
+            item["mtu"] = int(mtu_path.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            item["mtu"] = None
+        interfaces.append(item)
+
+    memory: dict[str, object] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition(":")
+            if separator and key in {"MemTotal", "MemAvailable"}:
+                memory[f"{key.lower()}_bytes"] = int(value.split()[0]) * 1024
+    except OSError as error:
+        memory["error"] = str(error)
+
+    return {
+        "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "platform": platform.platform(),
+        "kernel": {"release": kernel_release, "version": kernel_version},
+        "execution_environment": environment,
+        "cpu": {
+            "model": cpu_model,
+            "logical_count": os.cpu_count(),
+            "dmi": dmi_values,
+        },
+        "memory": memory,
+        "network": {
+            "selected_interface": selected_interface,
+            "selection_method": selection_method,
+            "local_address_for_load_generator": local_address,
+            "selection_error": interface_error,
+            "interfaces": interfaces,
+        },
+    }
