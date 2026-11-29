@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "issue": 9,
+  "seed": 20261129,
+  "replicates": 5,
+  "max_attempts": 3,
+  "cooldown_seconds": 30,
+  "peak_cooldown_seconds": 120,
+  "minimum_observations": 100000,
+  "common": {
+    "threads": 4,
+    "connections": 128,
+    "response_body_size": 64,
+    "xdp_mode": "generic",
+    "xdp_port": ["9000:pass"]
+  },
+  "scenarios": {
+    "baseline": {
+      "queue_depth": 256,
+      "batch_size": 32,
+      "fixed_buffers": false,
+      "fixed_files": false,
+      "xdp": false
+    },
+    "io_uring-only": {
+      "queue_depth": 512,
+      "batch_size": 64,
+      "fixed_buffers": true,
+      "fixed_files": true,
+      "xdp": false
+    },
+    "xdp-only": {
+      "queue_depth": 256,
+      "batch_size": 32,
+      "fixed_buffers": false,
+      "fixed_files": false,
+      "xdp": true
+    },
+    "joint": {
+      "queue_depth": 512,
+      "batch_size": 64,
+      "fixed_buffers": true,
+      "fixed_files": true,
+      "xdp": true
+    }
+  },
+  "loads": {
+    "moderate": {
+      "rps": 1000,
+      "noise_bps": 0,
+      "warmup_seconds": 15,
+      "duration_seconds": 120
+    },
+    "near_saturation": {
+      "rps": 5000,
+      "noise_bps": 0,
+      "warmup_seconds": 15,
+      "duration_seconds": 30
+    },
+    "peak_with_noise": {
+      "rps": 8000,
+      "noise_bps": 10000000,
+      "warmup_seconds": 20,
+      "duration_seconds": 20
+    }
+  }
+}
