@@ -75,9 +75,9 @@ def _load_plan(path: Path) -> dict[str, Any]:
     if (
         isinstance(plan["replicates"], bool)
         or not isinstance(plan["replicates"], int)
-        or plan["replicates"] <= 0
+        or plan["replicates"] < 2
     ):
-        raise ValueError("matrix replicates must be a positive integer")
+        raise ValueError("matrix replicates must be an integer of at least two")
     if (
         isinstance(plan["minimum_observations"], bool)
         or not isinstance(plan["minimum_observations"], int)
@@ -220,7 +220,16 @@ def _load_run(
         if not isinstance(value, str):
             raise ValueError(f"{metadata_path}: artifact path {name!r} is missing")
         path = Path(value)
-        return path if path.is_absolute() else ROOT / path
+        recorded_path = path if path.is_absolute() else ROOT / path
+        if recorded_path.is_file():
+            return recorded_path
+        copied_path = results_dir / path.name
+        if copied_path.is_file():
+            return copied_path
+        raise FileNotFoundError(
+            f"{metadata_path}: artifact {name!r} is missing at "
+            f"{recorded_path} and {copied_path}"
+        )
 
     histogram = _read_latency_histogram(artifact_path("latency_csv"))
     if sum(histogram.values()) != observations:
@@ -398,11 +407,16 @@ def analyze_series(
         }
 
     summaries = {}
+    p99_by_scenario = {}
     for scenario_name, scenario in plan["scenarios"].items():
         runs = [run for run in observations if run["scenario"] == scenario_name]
+        p99_values_us = [run["p99_ns"] / 1000 for run in runs]
+        p99_by_scenario[scenario_name] = p99_values_us
+        quartiles = statistics.quantiles(p99_values_us, n=4, method="inclusive")
         summaries[scenario_name] = {
             "replicates": len(runs),
-            "median_p99_us": statistics.median(run["p99_ns"] for run in runs) / 1000,
+            "median_p99_us": statistics.median(p99_values_us),
+            "p99_iqr_us": quartiles[2] - quartiles[0],
             "median_process_cpu_percent": statistics.median(
                 run["process_cpu_percent"] for run in runs
             ),
@@ -418,6 +432,23 @@ def analyze_series(
             "xdp_enabled": scenario["xdp"],
         }
     baseline_p99 = summaries["baseline"]["median_p99_us"]
+    baseline_values = p99_by_scenario["baseline"]
+    comparisons = {}
+    for index, (scenario_name, values) in enumerate(p99_by_scenario.items()):
+        median_difference = statistics.median(values) - baseline_p99
+        if scenario_name == "baseline":
+            interval = (0.0, 0.0)
+        else:
+            interval = _bootstrap_interval(
+                {"candidate": values, "baseline": baseline_values},
+                (("candidate", 1.0), ("baseline", -1.0)),
+                seed=20261200 + index,
+            )
+        comparisons[scenario_name] = {
+            "median_p99_difference_vs_baseline_us": median_difference,
+            "bootstrap_95_percent_interval_us": list(interval),
+            "improvement_supported": interval[1] < 0,
+        }
     minimum_throughput = plan["loads"][profile]["rps"] * plan["minimum_throughput_fraction"]
     feasible = [
         name for name, summary in summaries.items()
@@ -425,25 +456,49 @@ def analyze_series(
         and summary["minimum_throughput_rps"] >= minimum_throughput
     ]
     feasible.sort(key=lambda name: (summaries[name]["median_p99_us"], name))
-    recommendation = None
-    if feasible:
-        selected_name = feasible[0]
-        selected_p99 = summaries[selected_name]["median_p99_us"]
-        recommendation = {
-            "scenario": selected_name,
+
+    def candidate_result(name: str) -> dict[str, Any]:
+        selected_p99 = summaries[name]["median_p99_us"]
+        comparison = comparisons[name]
+        return {
+            "scenario": name,
             "configuration": {
-                "io_uring": summaries[selected_name]["io_uring"],
-                "xdp": summaries[selected_name]["xdp"],
+                "io_uring": summaries[name]["io_uring"],
+                "xdp": summaries[name]["xdp"],
             },
-            "xdp_enabled": summaries[selected_name]["xdp_enabled"],
+            "xdp_enabled": summaries[name]["xdp_enabled"],
             "median_p99_us": selected_p99,
             "p99_reduction_vs_baseline_percent": (
-                (baseline_p99 - selected_p99) / baseline_p99 * 100
+                (baseline_p99 - summaries[name]["median_p99_us"]) / baseline_p99 * 100
                 if baseline_p99
                 else None
             ),
-            "improves_over_baseline": selected_p99 < baseline_p99,
+            "p99_difference_95_percent_interval_us": (
+                comparison["bootstrap_95_percent_interval_us"]
+            ),
+            "confidence_supported_improvement": comparison["improvement_supported"],
+            "improves_over_baseline": summaries[name]["median_p99_us"] < baseline_p99,
         }
+    best_observed = candidate_result(feasible[0]) if feasible else None
+    supported = [
+        name for name in feasible
+        if name != "baseline" and comparisons[name]["improvement_supported"]
+    ]
+    recommendation = candidate_result(supported[0]) if supported else None
+    if not feasible:
+        recommendation_reason = (
+            "no measured configuration satisfies the CPU and throughput constraints"
+        )
+    elif recommendation is None:
+        recommendation_reason = (
+            "no feasible non-baseline configuration has a bootstrap interval wholly "
+            "below the baseline P99"
+        )
+    else:
+        recommendation_reason = (
+            "lowest median P99 among feasible configurations with a bootstrap "
+            "interval wholly below baseline"
+        )
 
     return {
         "profile": profile,
@@ -453,8 +508,11 @@ def analyze_series(
         "excluded_manifest_attempts": excluded,
         "scenarios": summaries,
         "factor_effects": effects,
+        "scenario_comparisons_vs_baseline": comparisons,
         "feasible_scenarios": feasible,
+        "best_observed_candidate": best_observed,
         "recommendation": recommendation,
+        "recommendation_reason": recommendation_reason,
         "limitations": [
             "io_uring effect represents the combined tested io_uring profile, not "
             "independent parameter effects",

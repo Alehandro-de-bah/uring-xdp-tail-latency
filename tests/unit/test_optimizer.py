@@ -11,7 +11,7 @@ from analysis.optimizer import _nearest_rank, analyze_series
 
 
 class OptimizerTests(unittest.TestCase):
-    def write_series(self, root, *, cpu_percent=20.0):
+    def write_series(self, root, *, cpu_percent=20.0, scenario_p99=None):
         results_dir = root / "results"
         results_dir.mkdir()
         matrix = {
@@ -58,7 +58,7 @@ class OptimizerTests(unittest.TestCase):
         matrix_path = root / "matrix.json"
         matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
 
-        scenario_p99 = {
+        scenario_p99 = scenario_p99 or {
             "baseline": 10_000,
             "io_uring-only": 8_000,
             "xdp-only": 9_000,
@@ -68,6 +68,9 @@ class OptimizerTests(unittest.TestCase):
         for scenario_name, scenario in matrix["scenarios"].items():
             for replicate in range(1, matrix["replicates"] + 1):
                 run_name = f"{scenario_name}-moderate-r{replicate}-a1"
+                p99_value = scenario_p99[scenario_name]
+                if isinstance(p99_value, list):
+                    p99_value = p99_value[replicate - 1]
                 csv_path = results_dir / f"{run_name}.csv"
                 with csv_path.open("w", newline="", encoding="utf-8") as output:
                     writer = csv.writer(output)
@@ -80,7 +83,7 @@ class OptimizerTests(unittest.TestCase):
                                 run_name,
                                 sequence,
                                 sequence * 1_000_000,
-                                scenario_p99[scenario_name],
+                                p99_value,
                                 64,
                             ]
                         )
@@ -104,8 +107,8 @@ class OptimizerTests(unittest.TestCase):
                     },
                     "result": {"csv_observations": 100},
                     "artifacts": {
-                        "latency_csv": str(csv_path),
-                        "wrk2_output": str(wrk2_path),
+                        "latency_csv": str(Path("results/original-series") / csv_path.name),
+                        "wrk2_output": str(Path("results/original-series") / wrk2_path.name),
                     },
                     "telemetry": {
                         "process_system": {
@@ -162,6 +165,45 @@ class OptimizerTests(unittest.TestCase):
 
             self.assertEqual(result["feasible_scenarios"], [])
             self.assertIsNone(result["recommendation"])
+
+    def test_withholds_recommendation_when_no_candidate_improves_baseline(self):
+        equal_p99 = {
+            "baseline": 10_000,
+            "io_uring-only": 10_000,
+            "xdp-only": 10_000,
+            "joint": 10_000,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_series(
+                Path(directory),
+                scenario_p99=equal_p99,
+            )
+
+            result = analyze_series(results_dir, matrix_path, "moderate", 50.0)
+
+            self.assertIsNone(result["recommendation"])
+            self.assertFalse(result["best_observed_candidate"]["improves_over_baseline"])
+
+    def test_withholds_recommendation_when_median_improves_but_interval_is_uncertain(self):
+        variable_p99 = {
+            "baseline": [10_000, 10_000],
+            "io_uring-only": [5_000, 12_000],
+            "xdp-only": [5_000, 13_000],
+            "joint": [5_000, 14_000],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_series(
+                Path(directory),
+                scenario_p99=variable_p99,
+            )
+
+            result = analyze_series(results_dir, matrix_path, "moderate", 50.0)
+
+            self.assertIsNone(result["recommendation"])
+            self.assertEqual(result["best_observed_candidate"]["scenario"], "io_uring-only")
+            self.assertFalse(
+                result["best_observed_candidate"]["confidence_supported_improvement"]
+            )
 
     def test_rejects_an_incomplete_factorial_profile(self):
         with tempfile.TemporaryDirectory() as directory:
