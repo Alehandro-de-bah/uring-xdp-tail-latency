@@ -12,6 +12,83 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ExperimentMatrixTests(unittest.TestCase):
+    def write_run(self, output_dir, run_name, *, observations=100_000, throughput=1000,
+                  wrk2_summary="", xdp_enabled=False, xdp_counters=None):
+        wrk2_path = output_dir / f"{run_name}.wrk2.txt"
+        wrk2_path.write_text(
+            f"{wrk2_summary}\nRequests/sec: {throughput:.2f}\n",
+            encoding="utf-8",
+        )
+        metadata = {
+            "status": "completed",
+            "result": {"csv_observations": observations},
+            "configuration": {
+                "io_uring": {
+                    "queue_depth": 256,
+                    "batch_size": 32,
+                    "fixed_buffers": False,
+                    "fixed_files": False,
+                },
+                "xdp": {
+                    "enabled": xdp_enabled,
+                    "interface": "lo" if xdp_enabled else None,
+                    "mode": "generic" if xdp_enabled else None,
+                    "port_rules": ["9000:pass"] if xdp_enabled else [],
+                    "ip_rules": [],
+                },
+            },
+            "artifacts": {
+                "wrk2_output": str(wrk2_path.resolve()),
+                "present": {
+                    "latency_csv": True,
+                    "wrk2_output": True,
+                    "server_log": True,
+                },
+            },
+            "environment": {
+                "execution_environment": "WSL2",
+                "network": {"selected_interface": "lo"},
+            },
+            "telemetry": {
+                "process_system": {
+                    "sample_count": 2,
+                    "process_cpu_percent": {"mean": 5.0},
+                    "system_cpu_percent": {"mean": 10.0},
+                },
+                "xdp_counters": {
+                    "values": xdp_counters
+                    if xdp_counters is not None
+                    else {"passed": 100, "dropped": 0, "aborted": 0},
+                },
+            },
+        }
+        (output_dir / f"{run_name}-timestamp.meta.json").write_text(
+            json.dumps(metadata), encoding="utf-8"
+        )
+
+    def validate(self, output_dir, run_name, *, target_rps=1000, xdp_enabled=False):
+        expected_xdp = {
+            "enabled": xdp_enabled,
+            "interface": "lo" if xdp_enabled else None,
+            "mode": "generic" if xdp_enabled else None,
+            "port_rules": ["9000:pass"] if xdp_enabled else [],
+            "ip_rules": [],
+        }
+        return validate_run(
+            output_dir,
+            run_name,
+            100_000,
+            target_rps,
+            0.95,
+            {
+                "queue_depth": 256,
+                "batch_size": 32,
+                "fixed_buffers": False,
+                "fixed_files": False,
+            },
+            expected_xdp,
+        )
+
     def test_issue_9_plan_expands_to_randomized_60_runs(self):
         plan = load_plan(ROOT / "experiments/issue-9-matrix.json")
 
@@ -39,54 +116,90 @@ class ExperimentMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "planned observations"):
                 load_plan(path)
 
+    def test_plan_rejects_invalid_minimum_throughput_fraction(self):
+        plan = json.loads((ROOT / "experiments/issue-9-matrix.json").read_text())
+        plan["minimum_throughput_fraction"] = 0
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix.json"
+            path.write_text(json.dumps(plan), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "minimum_throughput_fraction"):
+                load_plan(path)
+
     def test_run_validation_rejects_insufficient_observations(self):
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
             run_name = "001-baseline-moderate-r1-a1"
-            metadata = {
-                "status": "completed",
-                "result": {"csv_observations": 99_999},
-                "artifacts": {
-                    "present": {
-                        "latency_csv": True,
-                        "wrk2_output": True,
-                        "server_log": True,
-                    }
-                },
-            }
-            (output_dir / f"{run_name}-timestamp.meta.json").write_text(
-                json.dumps(metadata), encoding="utf-8"
-            )
+            self.write_run(output_dir, run_name, observations=99_999)
 
             self.assertIn(
                 "only 99999 observations",
-                validate_run(output_dir, run_name, 100_000, requires_xdp=False),
+                self.validate(output_dir, run_name),
             )
+
+    def test_run_validation_rejects_throughput_below_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-baseline-moderate-r1-a1"
+            self.write_run(output_dir, run_name, throughput=949.99)
+
+            self.assertIn("below 95% of target", self.validate(output_dir, run_name))
+
+    def test_run_validation_rejects_socket_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-baseline-moderate-r1-a1"
+            self.write_run(
+                output_dir,
+                run_name,
+                wrk2_summary="Socket errors: connect 1, read 0, write 0, timeout 0",
+            )
+
+            self.assertEqual(self.validate(output_dir, run_name), "wrk2 reported socket errors")
 
     def test_run_validation_requires_xdp_counters_for_xdp_scenarios(self):
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
             run_name = "001-xdp-only-moderate-r1-a1"
-            metadata = {
-                "status": "completed",
-                "result": {"csv_observations": 100_000},
-                "artifacts": {
-                    "present": {
-                        "latency_csv": True,
-                        "wrk2_output": True,
-                        "server_log": True,
-                    }
-                },
-                "telemetry": {"xdp_counters": {"values": None}},
-            }
-            (output_dir / f"{run_name}-timestamp.meta.json").write_text(
-                json.dumps(metadata), encoding="utf-8"
+            self.write_run(
+                output_dir,
+                run_name,
+                xdp_enabled=True,
+                xdp_counters=None,
+            )
+            metadata_path = output_dir / f"{run_name}-timestamp.meta.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["telemetry"]["xdp_counters"]["values"] = None
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+            self.assertEqual(
+                self.validate(output_dir, run_name, xdp_enabled=True),
+                "XDP counters are missing from metadata",
+            )
+
+    def test_run_validation_rejects_xdp_drops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-xdp-only-moderate-r1-a1"
+            self.write_run(
+                output_dir,
+                run_name,
+                xdp_enabled=True,
+                xdp_counters={"passed": 100, "dropped": 1, "aborted": 0},
             )
 
             self.assertEqual(
-                validate_run(output_dir, run_name, 100_000, requires_xdp=True),
-                "XDP counters are missing from metadata",
+                self.validate(output_dir, run_name, xdp_enabled=True),
+                "XDP recorded dropped or aborted packets",
             )
+
+    def test_run_validation_accepts_complete_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-baseline-moderate-r1-a1"
+            self.write_run(output_dir, run_name)
+
+            self.assertIsNone(self.validate(output_dir, run_name))
 
 
 if __name__ == "__main__":

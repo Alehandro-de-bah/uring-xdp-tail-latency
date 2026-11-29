@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import csv
 import json
 from pathlib import Path
 import socket
@@ -33,8 +34,8 @@ def main():
                 with urllib.request.urlopen(sys.argv[-1], timeout=3) as response:
                     response.read()
                 print("Detailed Percentile spectrum:")
-                print("100.0 0.500 10 2.0")
-                print("200.0 1.000 20 1.0")
+                print("1.000 0.500 10 2.0")
+                print("2.000 1.000 20 1.0")
                 """
             ),
             encoding="utf-8",
@@ -70,6 +71,12 @@ def main():
         metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
         if metadata["status"] != "completed":
             raise AssertionError(f"experiment did not complete: {metadata}")
+        with csv_files[0].open(newline="", encoding="utf-8") as source:
+            latencies_ns = [int(row["latency_ns"]) for row in csv.DictReader(source)]
+        if latencies_ns != [1_000_000] * 10 + [2_000_000] * 10:
+            raise AssertionError(
+                f"wrk2 milliseconds were not converted to nanoseconds: {latencies_ns}"
+            )
         if not metadata["artifacts"]["present"]["latency_csv"]:
             raise AssertionError("metadata must record the created latency CSV")
         if metadata["configuration"]["io_uring"]["batch_size"] != 32:
