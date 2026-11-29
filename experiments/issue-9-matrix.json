@@ -7,6 +7,7 @@
   "cooldown_seconds": 30,
   "peak_cooldown_seconds": 120,
   "minimum_observations": 100000,
+  "minimum_throughput_fraction": 0.95,
   "common": {
     "threads": 4,
     "connections": 128,
@@ -55,13 +56,13 @@
       "rps": 5000,
       "noise_bps": 0,
       "warmup_seconds": 15,
-      "duration_seconds": 30
+      "duration_seconds": 35
     },
     "peak_with_noise": {
       "rps": 8000,
       "noise_bps": 10000000,
       "warmup_seconds": 20,
-      "duration_seconds": 20
+      "duration_seconds": 30
     }
   }
 }

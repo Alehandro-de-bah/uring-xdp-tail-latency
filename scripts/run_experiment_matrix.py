@@ -7,6 +7,7 @@ import argparse
 import json
 import random
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -15,6 +16,11 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "run_experiment.py"
+REQUESTS_PER_SECOND = re.compile(r"^\s*Requests/sec:\s*([0-9]+(?:\.[0-9]+)?)\s*$", re.MULTILINE)
+SOCKET_ERRORS = re.compile(
+    r"Socket errors:\s*connect\s+(\d+),\s*read\s+(\d+),\s*write\s+(\d+),\s*timeout\s+(\d+)"
+)
+HTTP_ERRORS = re.compile(r"Non-2xx or 3xx responses:\s*(\d+)")
 
 
 def load_plan(path: Path) -> dict[str, object]:
@@ -25,6 +31,7 @@ def load_plan(path: Path) -> dict[str, object]:
         "replicates",
         "max_attempts",
         "minimum_observations",
+        "minimum_throughput_fraction",
         "common",
         "scenarios",
         "loads",
@@ -35,6 +42,13 @@ def load_plan(path: Path) -> dict[str, object]:
     for field in ("replicates", "max_attempts", "minimum_observations"):
         if not isinstance(plan[field], int) or plan[field] <= 0:
             raise ValueError(f"{field} must be a positive integer")
+    throughput_fraction = plan["minimum_throughput_fraction"]
+    if (
+        isinstance(throughput_fraction, bool)
+        or not isinstance(throughput_fraction, (int, float))
+        or not 0 < throughput_fraction <= 1
+    ):
+        raise ValueError("minimum_throughput_fraction must be a number in (0, 1]")
     if not isinstance(plan["scenarios"], dict) or not isinstance(plan["loads"], dict):
         raise ValueError("scenarios and loads must be objects")
     for load_name, load in plan["loads"].items():
@@ -123,7 +137,9 @@ def build_command(plan: dict[str, object], entry: dict[str, object], args: argpa
 
 
 def validate_run(output_dir: Path, run_name: str, minimum_observations: int,
-                 requires_xdp: bool) -> str | None:
+                 target_rps: int, minimum_throughput_fraction: float,
+                 expected_io_uring: dict[str, object],
+                 expected_xdp: dict[str, object]) -> str | None:
     metadata_paths = sorted(output_dir.glob(f"{run_name}-*.meta.json"))
     if not metadata_paths:
         return "runner did not create a metadata file"
@@ -134,6 +150,21 @@ def validate_run(output_dir: Path, run_name: str, minimum_observations: int,
         return f"metadata status is {metadata.get('status')!r}"
     if metadata.get("cleanup_errors"):
         return "runner reported cleanup errors"
+
+    configuration = metadata.get("configuration")
+    if not isinstance(configuration, dict):
+        return "experiment configuration is missing from metadata"
+    io_uring = configuration.get("io_uring")
+    if not isinstance(io_uring, dict) or any(
+        io_uring.get(key) != value for key, value in expected_io_uring.items()
+    ):
+        return "io_uring configuration does not match the matrix"
+    xdp = configuration.get("xdp")
+    if not isinstance(xdp, dict) or any(
+        xdp.get(key) != value for key, value in expected_xdp.items()
+    ):
+        return "XDP configuration does not match the matrix"
+
     result = metadata.get("result")
     observations = result.get("csv_observations") if isinstance(result, dict) else None
     if not isinstance(observations, int) or observations < minimum_observations:
@@ -146,10 +177,65 @@ def validate_run(output_dir: Path, run_name: str, minimum_observations: int,
     missing = [name for name in required_artifacts if not artifacts.get(name)]
     if missing:
         return f"missing required artifacts: {', '.join(missing)}"
-    if requires_xdp:
+
+    environment = metadata.get("environment")
+    network = environment.get("network") if isinstance(environment, dict) else None
+    telemetry = metadata.get("telemetry")
+    process_system = telemetry.get("process_system") if isinstance(telemetry, dict) else None
+    if not isinstance(environment, dict) or not environment.get("execution_environment"):
+        return "environment metadata is missing"
+    if not isinstance(network, dict) or not network.get("selected_interface"):
+        return "network interface metadata is missing"
+    if not isinstance(process_system, dict) or not isinstance(
+        process_system.get("sample_count"), int
+    ) or process_system["sample_count"] <= 0:
+        return "process/system telemetry is missing"
+    for metric_name in ("process_cpu_percent", "system_cpu_percent"):
+        metric = process_system.get(metric_name)
+        if not isinstance(metric, dict) or not isinstance(metric.get("mean"), (int, float)):
+            return f"{metric_name} telemetry is missing"
+
+    wrk2_path_value = metadata.get("artifacts", {}).get("wrk2_output")
+    if not isinstance(wrk2_path_value, str):
+        return "wrk2 output path is missing from metadata"
+    wrk2_path = Path(wrk2_path_value)
+    if not wrk2_path.is_absolute():
+        wrk2_path = ROOT / wrk2_path
+    if not wrk2_path.is_file():
+        return "wrk2 output file is missing"
+    wrk2_output = wrk2_path.read_text(encoding="utf-8", errors="replace")
+    rate_match = REQUESTS_PER_SECOND.search(wrk2_output)
+    if rate_match is None:
+        return "wrk2 output does not report Requests/sec"
+    achieved_rps = float(rate_match.group(1))
+    minimum_rps = target_rps * minimum_throughput_fraction
+    if achieved_rps < minimum_rps:
+        return (
+            f"throughput {achieved_rps:.2f} RPS is below "
+            f"{minimum_throughput_fraction:.0%} of target {target_rps} RPS"
+        )
+
+    socket_errors_match = SOCKET_ERRORS.search(wrk2_output)
+    if "Socket errors:" in wrk2_output and socket_errors_match is None:
+        return "could not parse wrk2 socket error summary"
+    if socket_errors_match and any(int(value) for value in socket_errors_match.groups()):
+        return "wrk2 reported socket errors"
+    http_errors_match = HTTP_ERRORS.search(wrk2_output)
+    if "Non-2xx or 3xx responses:" in wrk2_output and http_errors_match is None:
+        return "could not parse wrk2 HTTP error summary"
+    if http_errors_match and int(http_errors_match.group(1)) > 0:
+        return "wrk2 reported non-2xx/3xx HTTP responses"
+
+    if expected_xdp["enabled"]:
         counters = metadata.get("telemetry", {}).get("xdp_counters", {}).get("values")
         if not isinstance(counters, dict):
             return "XDP counters are missing from metadata"
+        if any(not isinstance(counters.get(key), int) for key in ("passed", "dropped", "aborted")):
+            return "XDP counters are incomplete in metadata"
+        if counters["passed"] <= 0:
+            return "XDP did not record any passed packets"
+        if counters["dropped"] or counters["aborted"]:
+            return "XDP recorded dropped or aborted packets"
     return None
 
 
@@ -179,6 +265,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     plan = load_plan(args.matrix)
+    common = plan["common"]
     if args.cooldown_seconds is not None and args.cooldown_seconds < 0:
         raise ValueError("--cooldown-seconds cannot be negative")
     entries = expand_plan(plan)
@@ -219,7 +306,19 @@ def main() -> int:
                     args.output_dir,
                     run_name,
                     plan["minimum_observations"],
-                    scenario["xdp"],
+                    load["rps"],
+                    plan["minimum_throughput_fraction"],
+                    {
+                        key: scenario[key]
+                        for key in ("queue_depth", "batch_size", "fixed_buffers", "fixed_files")
+                    },
+                    {
+                        "enabled": scenario["xdp"],
+                        "interface": args.xdp_interface if scenario["xdp"] else None,
+                        "mode": common["xdp_mode"] if scenario["xdp"] else None,
+                        "port_rules": common.get("xdp_port", []) if scenario["xdp"] else [],
+                        "ip_rules": common.get("xdp_ip", []) if scenario["xdp"] else [],
+                    },
                 )
             )
             attempt_result = {

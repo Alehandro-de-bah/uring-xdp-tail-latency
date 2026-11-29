@@ -78,11 +78,11 @@ def convert_spectrum(raw_path: Path, csv_path: Path, run_id: str, payload_bytes:
             match = SPECTRUM.match(line)
             if not match:
                 continue
-            latency_us, _percentile, total_count = match.groups()
+            latency_ms, _percentile, total_count = match.groups()
             count = int(total_count)
             delta = count - last_count
             if delta > 0:
-                rows.append((round(float(latency_us) * 1000), delta))
+                rows.append((round(float(latency_ms) * 1_000_000), delta))
                 last_count = count
     if not rows:
         raise ValueError(f"could not parse wrk2 detailed percentile spectrum from {raw_path}")
@@ -383,7 +383,10 @@ def main() -> int:
                                    args.rps, args.duration_seconds)
         metadata["result"] = {
             "csv_observations": samples,
-            "latency_source": "wrk2 detailed percentile spectrum; histogram bucket upper bounds",
+            "latency_source": (
+                "wrk2 detailed percentile spectrum; histogram bucket upper bounds "
+                "converted from milliseconds to nanoseconds"
+            ),
         }
         print(f"CSV: {csv_path} ({samples} weighted histogram observations)")
         print(f"wrk2 output: {raw_path}")
