@@ -14,11 +14,15 @@
 │   └── latency_analysis.ipynb            # анализ результатов и графики
 ├── scripts/
 │   ├── run_experiment.py                 # open-loop runner wrk2
+│   ├── run_experiment_matrix.py           # оркестратор матрицы Issue #9
 │   ├── generate_background_noise.py      # rate-limited UDP noise
 │   └── experiment_telemetry.py           # Linux environment and resource telemetry
 ├── docs/
 │   ├── architecture-and-parameters.md     # модель пути запроса и параметры эксперимента
+│   ├── experiment-methodology.md           # матрица и методика Issue #9
 │   └── research-proposal.md              # обоснование и постановка исследования
+├── experiments/
+│   └── issue-9-matrix.json                 # машиночитаемый план 60 реплик
 ├── xdp/
 │   ├── Makefile                           # сборка eBPF-объектника
 │   └── xdp_filter.bpf.c                   # XDP-парсер, фильтр портов и счётчики
@@ -219,6 +223,15 @@ python3 scripts/run_experiment.py \
 восстанавливается по целевому RPS. Сохраняйте также исходный `*.wrk2.txt` для точных
 перцентилей и аудита. Runner блокирует запуск из `/mnt/c` и с обнаруживаемых Windows/shared
 файловых систем; сохраняйте артефакты на Linux-файловую систему.
+
+Планирование многофакторной серии из Issue #9 описано в
+[`docs/experiment-methodology.md`](docs/experiment-methodology.md). Проверить порядок
+и команды без запуска измерений можно через
+`python3 scripts/run_experiment_matrix.py --dry-run --xdp-interface <iface>
+--noise-host <address>`. Полный запуск выполняет 60 реплик последовательно, с
+рандомизацией и паузами охлаждения, проверяет фактическое число наблюдений,
+повторяет невалидные реплики до трёх раз и сохраняет результаты в
+`series-manifest.json`.
 
 Для каждого прогона рядом с CSV создаётся `<run>.meta.json` со статусом запуска,
 версией ядра, типом среды (WSL2, VM, контейнер или bare metal), моделью CPU,
