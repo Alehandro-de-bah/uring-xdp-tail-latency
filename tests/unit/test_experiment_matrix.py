@@ -106,6 +106,39 @@ class ExperimentMatrixTests(unittest.TestCase):
             },
         )
 
+    def test_plan_can_restrict_scenarios_per_load_profile(self):
+        plan = json.loads((ROOT / "experiments/issue-9-matrix.json").read_text())
+        plan["replicates"] = 2
+        plan["loads"] = {
+            "holdout": {
+                "rps": 1000,
+                "noise_bps": 0,
+                "duration_seconds": 100,
+                "scenarios": ["baseline", "joint"],
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix.json"
+            path.write_text(json.dumps(plan), encoding="utf-8")
+
+            entries = expand_plan(load_plan(path))
+
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(
+            {entry["scenario"] for entry in entries},
+            {"baseline", "joint"},
+        )
+
+    def test_plan_rejects_unknown_scenario_for_load_profile(self):
+        plan = json.loads((ROOT / "experiments/issue-9-matrix.json").read_text())
+        plan["loads"]["moderate"]["scenarios"] = ["missing"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix.json"
+            path.write_text(json.dumps(plan), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "scenario matrix"):
+                load_plan(path)
+
     def test_plan_rejects_load_below_minimum_observation_count(self):
         plan = json.loads((ROOT / "experiments/issue-9-matrix.json").read_text())
         plan["loads"]["moderate"]["duration_seconds"] = 1
