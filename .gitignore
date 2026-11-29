@@ -3,5 +3,7 @@
 .vscode
 .venv
 .cache
+__pycache__/
+*.py[cod]
 analysis/.ipynb_checkpoints
 /results
