@@ -1,95 +1,145 @@
-# Results and practical recommendations
+# Результаты исследования и практические рекомендации
 
-## What the experiments support
+Этот документ фиксирует итоговую интерпретацию экспериментов. Он предназначен для
+подготовки научной статьи: здесь отделены наблюдаемые результаты от статистически
+подтверждённых выводов, а также явно указаны границы применимости результатов.
+Пошаговое воспроизведение стенда описано в [руководстве по воспроизведению](./experiment-runbook.md).
 
-The Issue #10 factorial matrix completed 60 valid loopback runs (five per
-scenario/profile). The optimizer selected the lowest observed median P99 for
-each profile, but none of the 95% bootstrap intervals for candidate-minus-
-baseline P99 lay fully below zero:
+## Краткий итог
 
-| Profile | Lowest observed candidate | Baseline median P99, ms | Candidate median P99, ms | Δ P99, ms (95% bootstrap interval) |
+Выполненные серии не подтверждают устойчивого снижения P99-задержки при
+исследованных настройках `io_uring`, XDP или их совместного применения. В
+отдельных сериях некоторые кандидаты имели меньшую наблюдаемую медиану P99, но
+95%-е bootstrap-интервалы разности `candidate − baseline` включали ноль. Поэтому
+минимум наблюдаемой медианы нельзя использовать как достаточное основание для
+рекомендации.
+
+При этом эксперимент на изолированной паре `veth` подтвердил, что native XDP
+действительно отбрасывает предназначенный для фильтрации UDP-шум до его попадания
+в UDP-стек. Это подтверждает корректность сетевого пути и самого механизма
+фильтрации, но не доказывает выигрыша HTTP-задержки.
+
+## Что именно измерялось
+
+Единицей наблюдения был независимый запуск HTTP-сервера и `wrk2`. Основная метрика
+— P99 времени от отправки HTTP-запроса до получения ответа; дополнительно
+сохранялись P95 и P99.9. Для каждого запуска сохранялись histogram-CSV, исходный
+вывод `wrk2`, журнал сервера, метаданные окружения и телеметрия. CSV разворачивает
+кумулятивные histogram buckets `wrk2` по их верхним границам, поэтому это не
+timestamped trace каждого запроса. Исходный `*.wrk2.txt` является обязательным
+источником для аудита.
+
+Сравнивались четыре конфигурации:
+
+| Конфигурация | `io_uring` | XDP |
+|---|---|---|
+| `baseline` | `queue_depth=256`, `batch_size=32`, fixed buffers/files выключены | выключен |
+| `io_uring-only` | `queue_depth=512`, `batch_size=64`, fixed buffers/files включены | выключен |
+| `xdp-only` | параметры baseline | включён, allowlist TCP-порта |
+| `joint` | параметры `io_uring-only` | включён, allowlist TCP-порта |
+
+Для loopback-матриц XDP работал в generic/SKB-режиме. Для отдельной veth-проверки
+использовался native/DRV-режим и правило `198.18.11.3:drop` для UDP-шума.
+
+## Основная факторная серия Issue #10
+
+Матрица содержала 60 валидных запусков: четыре конфигурации, три профиля нагрузки
+и по пять реплик. Оптимизатор выбирал вариант с наименьшей наблюдаемой медианой
+P99 для каждого профиля. Ни один интервал разности с baseline не оказался целиком
+ниже нуля.
+
+| Профиль | Лучший наблюдаемый кандидат | Baseline, медиана P99, ms | Кандидат, медиана P99, ms | Δ P99, ms (95% bootstrap-интервал) |
 |---|---|---:|---:|---:|
-| `moderate` | `xdp-only` | 722.943 | 574.463 | -148.480 ([-634.880, 351.232]) |
-| `near_saturation` | `io_uring-only` | 644.607 | 3.735 | -640.872 ([-905.064, 563.712]) |
-| `peak_with_noise` | `joint` | 389.375 | 2.395 | -386.980 ([-1417.892, 875.214]) |
+| `moderate` | `xdp-only` | 722.943 | 574.463 | −148.480 (−634.880; 351.232) |
+| `near_saturation` | `io_uring-only` | 644.607 | 3.735 | −640.872 (−905.064; 563.712) |
+| `peak_with_noise` | `joint` | 389.375 | 2.395 | −386.980 (−1417.892; 875.214) |
 
-The independent Issue #11 holdout used ten baseline and ten candidate runs for
-each profile. It also failed to confirm a reduction: all three 95% intervals
-included zero. In the 8000 RPS + 5 Mbit/s noise profile, the joint candidate's
-median was lower (`3.131 ms` vs `348.718 ms`), but its interval was
-`[-1099.048, 7.460] ms`; that point estimate is not evidence of a stable
-improvement. See the [Issue #10 report](./issue-10-experiment-results.md) and
-[Issue #11 holdout report](./issue-11-holdout-validation.md) for the full data
-and constraints.
+Широкие интервалы вызваны большой межрепличной вариативностью. Поэтому эти
+точечные улучшения следует описывать в статье как наблюдаемые, но
+неподтверждённые эффекты, а не как доказанную эффективность настройки.
 
-The later one-replicate veth smoke established the packet path, not a latency
-effect. At 2500 RPS with 5 Mbit/s UDP noise, baseline P99 was `3.98 ms` and
-native-XDP P99 was `4.11 ms`; the runs had fewer than 100,000 histogram
-observations and are excluded from statistical comparisons. XDP dropped all
-23,438 noise packets seen as UDP `NoPorts` in the matching baseline, with zero
-UDP `NoPorts` in the XDP run. Details are in the
-[variability investigation](./issue-11-variability-investigation.md).
+## Независимая loopback-проверка Issue #11
 
-An eight-run veth factorial screening series completed with two replicates per
-scenario, all meeting the observation, throughput, and intentional-drop checks.
-The optimizer's lowest observed median was `xdp-only`: `2.638 ms` vs `6.511 ms`
-for baseline, a difference of `-3.873 ms`. Its 95% bootstrap interval was
-`[-7.840, 0.094] ms`, so it included zero. A separate, preselected 20-run veth
-holdout then compared ten baseline and ten `xdp-only` replicates at 2500 RPS
-with 5 Mbit/s UDP noise:
+Holdout-матрица была определена заранее и включала десять baseline- и десять
+кандидатных реплик в каждом профиле. Все 60 валидных запусков удовлетворили
+ограничениям по throughput и CPU, однако все три интервала снова включили ноль.
 
-| Candidate | Baseline P99 median (IQR), ms | Candidate P99 median (IQR), ms | Δ P99, ms (95% bootstrap interval) |
+| Профиль | Кандидат | Baseline P99, медиана (IQR), ms | Кандидат P99, медиана (IQR), ms | Δ P99, ms (95% bootstrap-интервал) |
+|---|---|---:|---:|---:|
+| `2500 RPS` | `xdp-only` | 2.086 (1046.588) | 464.107 (1119.464) | +462.021 (−858.160; 1147.865) |
+| `6000 RPS` | `io_uring-only` | 2.362 (951.381) | 417.667 (1035.149) | +415.305 (−856.310; 1037.066) |
+| `8000 RPS + 5 Mbit/s noise` | `joint` | 348.718 (1051.905) | 3.131 (5.873) | −345.587 (−1099.048; 7.460) |
+
+В третьем профиле точечная медиана joint была существенно меньше, но интервал
+включал и отсутствие эффекта, и ухудшение, и поэтому не даёт основания объявлять
+XDP/io_uring улучшением.
+
+## Проверка реального XDP-пути на veth
+
+Однорепличный smoke-тест показал: при 2500 RPS и 5 Mbit/s UDP-шума baseline имел
+P99 `3.98 ms`, native XDP — `4.11 ms`. Эти запуски содержали менее 100 000
+наблюдений и не используются как статистическое сравнение.
+
+Затем были выполнены две серии: screening из восьми запусков и независимый holdout
+из 20 запусков. В holdout все запуски были валидны и содержали не менее 124 565
+наблюдений:
+
+| Сравнение | Baseline P99, медиана (IQR), ms | XDP P99, медиана (IQR), ms | Δ P99, ms (95%-й интервал) |
 |---|---:|---:|---:|
-| `xdp-only` | 2.307 (0.337) | 2.409 (2.621) | +0.102 ([-0.247, 3.298]) |
+| veth, 2500 RPS + 5 Mbit/s noise | 2.307 (0.337) | 2.409 (2.621) | +0.102 (−0.247; 3.298) |
 
-All holdout runs passed the validity checks and had at least 124,565 histogram
-observations. Each XDP run dropped exactly 31,250 noise packets with zero XDP
-aborts; each corresponding baseline run recorded 31,250 additional UDP
-`NoPorts`. This confirms that native XDP filtered the intended traffic, but the
-95% interval includes zero and the P99 point estimate is slightly worse with
-XDP. The screening improvement did not reproduce, so no latency benefit or
-optimizer recommendation is supported for this profile. See the [Issue #11
-holdout report](./issue-11-holdout-validation.md) and [variability
-investigation](./issue-11-variability-investigation.md).
+Каждый XDP-запуск отбросил ровно 31 250 шумовых пакетов, `aborted=0`; в baseline
+та же величина наблюдалась как дополнительные UDP `NoPorts`. Следовательно,
+XDP-фильтрация была фактически выполнена до UDP-стека, но снижения P99 не
+подтверждено.
 
-## Recommendations
+## Практические рекомендации
 
-1. Do not select `io_uring` or XDP settings from the lowest observed median
-   alone. The optimizer correctly returns no confirmed recommendation for the
-   loopback factorials and either holdout series.
-2. Keep the unmodified configuration as the comparison baseline. Treat the
-   tested `io_uring` bundle and XDP modes as candidates, not general-purpose
-   defaults, until an independent interval supports an improvement under the
-   target CPU and throughput constraints.
-3. Evaluate XDP only with an explicitly defined packet path and traffic to
-   filter. Loopback `XDP_PASS` did not test a meaningful filtering benefit.
-   The veth scenario confirms real `XDP_DROP`, but the independent holdout found
-   no P99 improvement at the tested load.
-4. Do not add more `io_uring_params.flags` to the current experiment matrix
-   until the network path and tail-latency variability are stable. Kernel
-   capability fields such as `features` are observations, not setup flags.
-5. Scope any future recommendation to the measured kernel, interface, load,
-   response size, CPU budget, and WSL2/host configuration. These results do not
-   establish behavior on other machines or production network interfaces.
+1. Не выбирать `io_uring` или XDP по одной минимальной наблюдаемой медиане P99.
+   Рекомендация допустима только при выполнении ограничений по CPU и throughput и
+   при 95%-м интервале улучшения, полностью лежащем ниже нуля.
+2. Использовать неизменённую конфигурацию как baseline. Проверенные наборы
+   `io_uring` и XDP считать кандидатами, а не универсальными настройками по
+   умолчанию.
+3. Оценивать XDP только на явно определённом сетевом пути с трафиком, который
+   действительно нужно фильтровать. Loopback с `XDP_PASS` проверяет attach и
+   прохождение пакетов, но не разгрузку от вредного трафика.
+4. Не добавлять новые `io_uring_params.flags` в текущую матрицу до стабилизации
+   сетевого пути и источника хвостовой вариативности. Поля kernel capabilities
+   (`features`) являются наблюдениями ядра, а не входными setup-флагами.
+5. Любую будущую рекомендацию ограничивать конкретными версиями ядра, интерфейсом,
+   нагрузкой, размером ответа, CPU-бюджетом и конфигурацией WSL2/хоста.
 
-## Reproducing the analysis
+## Ограничения и корректная формулировка для статьи
 
-Run all cells in [`analysis/latency_analysis.ipynb`](../analysis/latency_analysis.ipynb).
-It reads successful runs through their manifests, calculates nearest-rank
-P95/P99/P99.9 per run, summarizes independent runs with median and IQR, and
-exports vector figures to `results/figures/`:
+Эксперименты не доказывают отсутствие эффекта вообще. Они показывают, что в
+исследованном окружении и при заданных нагрузках не удалось статистически
+подтвердить устойчивое уменьшение P99. Наблюдаемая вариативность включает редкие
+паузы порядка сотен миллисекунд и секунд; имеющаяся телеметрия не позволяет
+однозначно локализовать их между `wrk2`, сервером, Linux/WSL2 и Windows-хостом.
 
-- `issue-12-quantiles-by-scenario.pdf`
-- `issue-12-p99-vs-cpu.pdf`
-- `issue-12-holdout-p99-delta.pdf`
+Корректный тезис для научной статьи:
 
-The analysis treats a run as the independent unit. The input CSVs expand the
-wrk2 percentile histogram and use bucket upper bounds; they are not timestamped
-per-request traces. Issue #10 and the original Issue #11 holdout use WSL2
-loopback; the additional Issue #11 holdout uses an isolated veth pair with
-native XDP and real UDP noise. The notebook keeps the older
-`latency_lab bench` TCP RTT plots as a separate closed-loop analysis.
+> В заданном WSL2-стенде и при исследованных профилях нагрузки применение
+> проверенных конфигураций `io_uring` и XDP не обеспечило статистически
+> подтверждённого снижения P99. Native XDP корректно фильтровал целевой UDP-трафик
+> на veth-пути, однако этот сетевой эффект не трансформировался в доказанный
+> выигрыш HTTP-хвостовой задержки.
 
-Raw experiment artifacts remain in the ignored `results/` directory and are not
-committed. For reproducibility, retain each run's CSV, metadata, raw wrk2 output,
-and series manifest together.
+## Воспроизведение анализа
+
+Установите зависимости и запустите все ячейки
+[`analysis/latency_analysis.ipynb`](../analysis/latency_analysis.ipynb). Notebook
+читает успешные запуски через manifest, рассчитывает nearest-rank P95/P99/P99.9
+внутри каждого запуска, агрегирует независимые реплики по медиане и IQR и сохраняет
+графики в `results/figures/`:
+
+- `issue-12-quantiles-by-scenario.pdf`;
+- `issue-12-p99-vs-cpu.pdf`;
+- `issue-12-holdout-p99-delta.pdf`.
+
+Полный порядок команд, диагностика невалидных запусков и правила очистки стенда
+приведены в [руководстве по воспроизведению](./experiment-runbook.md). Исходные
+артефакты находятся в локальном, исключённом из Git каталоге `results/`; для
+воспроизводимости нужно сохранять CSV, metadata, raw `wrk2`, server log и
+`series-manifest.json` вместе.

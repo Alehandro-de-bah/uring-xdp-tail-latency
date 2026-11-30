@@ -1,6 +1,6 @@
 # uring-xdp-tail-latency
 
-Экспериментальный C++20-проект для исследования совместного влияния `io_uring` и eBPF/XDP на хвостовые задержки сетевого сервиса. Научное обоснование темы, цель и задачи исследования находятся в [docs/research-proposal.md](docs/research-proposal.md).
+Экспериментальный C++20-проект для исследования совместного влияния `io_uring` и eBPF/XDP на хвостовые задержки сетевого сервиса. Научное обоснование темы, цель и задачи исследования находятся в [docs/research-proposal.md](docs/research-proposal.md). Итоговые выводы приведены в [docs/results-and-recommendations.md](docs/results-and-recommendations.md), а полный пошаговый сценарий воспроизведения — в [docs/experiment-runbook.md](docs/experiment-runbook.md).
 
 > Реализованы TCP echo-сервис и минимальный HTTP/1.1 keep-alive режим на io_uring, базовый closed-loop измеритель TCP RTT с выгрузкой сырых измерений в CSV и опциональное управление XDP при наличии libbpf. HTTP-режим совместим с HTTP-нагрузкой wrk2, но сам по себе не заменяет open-loop измерения.
 
@@ -22,7 +22,9 @@
 ├── docs/
 │   ├── architecture-and-parameters.md     # модель пути запроса и параметры эксперимента
 │   ├── experiment-methodology.md           # матрица и методика Issue #9
-│   └── research-proposal.md              # обоснование и постановка исследования
+│   ├── research-proposal.md              # обоснование и постановка исследования
+│   ├── results-and-recommendations.md    # результаты, ограничения и выводы
+│   └── experiment-runbook.md             # пошаговое воспроизведение экспериментов
 ├── experiments/
 │   └── issue-9-matrix.json                 # машиночитаемый план 60 реплик
 ├── xdp/
