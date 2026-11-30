@@ -38,6 +38,18 @@ namespace {
 
 volatile std::sig_atomic_t stop_requested = 0;
 
+const char* xdp_attach_mode_name(config::XdpAttachMode mode) {
+    switch (mode) {
+    case config::XdpAttachMode::generic:
+        return "generic";
+    case config::XdpAttachMode::native:
+        return "native";
+    case config::XdpAttachMode::hardware:
+        return "hardware";
+    }
+    return "unknown";
+}
+
 void handle_stop_signal(int) {
     stop_requested = 1;
 }
@@ -238,8 +250,7 @@ class TcpEchoServer {
 #ifdef LATENCY_LAB_HAS_XDP
         if (xdp_attachment.has_value()) {
             std::cout << "XDP attached to " << config_.xdp.interface_name << " in "
-                      << (config_.xdp.attach_mode == config::XdpAttachMode::generic ? "generic"
-                                                                                    : "native")
+                      << xdp_attach_mode_name(config_.xdp.attach_mode)
                       << " mode.\n"
                       << std::flush;
         }

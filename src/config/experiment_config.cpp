@@ -95,8 +95,10 @@ std::vector<std::string> ExperimentConfig::validate() const {
         } else if (xdp.interface_name.size() > 15) {
             errors.emplace_back("XDP interface name must not exceed 15 characters");
         }
-        if (xdp.attach_mode != XdpAttachMode::generic && xdp.attach_mode != XdpAttachMode::native) {
-            errors.emplace_back("XDP attach mode must be generic or native");
+        if (xdp.attach_mode != XdpAttachMode::generic &&
+            xdp.attach_mode != XdpAttachMode::native &&
+            xdp.attach_mode != XdpAttachMode::hardware) {
+            errors.emplace_back("XDP attach mode must be generic, native, or hardware");
         }
         if (xdp.port_rules.size() > 256) {
             errors.emplace_back("XDP supports at most 256 port rules");

@@ -113,6 +113,12 @@ int main() {
         return fail("valid XDP interface and filter rules should be accepted");
     }
 
+    auto hardware_xdp = enabled_xdp;
+    hardware_xdp.xdp.attach_mode = latency_lab::config::XdpAttachMode::hardware;
+    if (!hardware_xdp.validate().empty()) {
+        return fail("hardware XDP mode should be accepted as an explicit attach mode");
+    }
+
     auto xdp_without_interface = ExperimentConfig{};
     xdp_without_interface.xdp.enabled = true;
     if (xdp_without_interface.validate().empty()) {
@@ -141,6 +147,12 @@ int main() {
     xdp_rules_without_enable.xdp.port_rules.push_back({9000, latency_lab::config::XdpAction::pass});
     if (xdp_rules_without_enable.validate().empty()) {
         return fail("XDP rules without enabling XDP should be rejected");
+    }
+
+    auto xdp_mode_without_enable = ExperimentConfig{};
+    xdp_mode_without_enable.xdp.attach_mode = latency_lab::config::XdpAttachMode::hardware;
+    if (xdp_mode_without_enable.validate().empty()) {
+        return fail("an XDP attach mode without enabling XDP should be rejected");
     }
 
     return 0;

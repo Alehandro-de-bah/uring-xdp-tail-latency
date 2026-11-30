@@ -58,6 +58,17 @@ def load_plan(path: Path) -> dict[str, object]:
             raise ValueError(f"load {load_name!r} must define integer rps and duration_seconds")
         if load["rps"] <= 0 or load["duration_seconds"] <= 0:
             raise ValueError(f"load {load_name!r} must use positive rps and duration_seconds")
+        selected_scenarios = load.get("scenarios", list(plan["scenarios"]))
+        if (
+            not isinstance(selected_scenarios, list)
+            or not selected_scenarios
+            or any(not isinstance(name, str) for name in selected_scenarios)
+            or len(set(selected_scenarios)) != len(selected_scenarios)
+            or any(name not in plan["scenarios"] for name in selected_scenarios)
+        ):
+            raise ValueError(
+                f"load {load_name!r} scenarios must be unique names from the scenario matrix"
+            )
         observations = load["rps"] * load["duration_seconds"]
         if observations < plan["minimum_observations"]:
             raise ValueError(
@@ -71,6 +82,9 @@ def expand_plan(plan: dict[str, object]) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for scenario_name in plan["scenarios"]:
         for load_name in plan["loads"]:
+            load = plan["loads"][load_name]
+            if scenario_name not in load.get("scenarios", plan["scenarios"]):
+                continue
             for replicate in range(1, plan["replicates"] + 1):
                 entries.append(
                     {
@@ -334,7 +348,7 @@ def main() -> int:
             write_manifest(manifest_path, manifest)
             wait_seconds = (
                 plan.get("peak_cooldown_seconds", cooldown)
-                if entry["load"] == "peak_with_noise"
+                if load["noise_bps"] > 0
                 else cooldown
             )
             if wait_seconds:

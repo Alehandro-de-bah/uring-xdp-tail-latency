@@ -17,7 +17,7 @@ struct IoUringConfig {
 
 enum class ServerProtocol { echo, http };
 
-enum class XdpAttachMode { generic, native };
+enum class XdpAttachMode { generic, native, hardware };
 enum class XdpAction { pass, drop };
 
 struct XdpPortRule {
