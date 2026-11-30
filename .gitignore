@@ -6,4 +6,4 @@
 __pycache__/
 *.py[cod]
 analysis/.ipynb_checkpoints
-/results
+/results/issue-*
