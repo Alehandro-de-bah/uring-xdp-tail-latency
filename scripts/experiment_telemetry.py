@@ -37,6 +37,35 @@ def _read_system_counters(proc_root: Path) -> dict[str, int]:
     return counters
 
 
+def _read_pressure(proc_root: Path) -> dict[str, dict[str, float | int]]:
+    pressure: dict[str, dict[str, float | int]] = {}
+    pressure_root = proc_root / "pressure"
+    for resource in ("cpu", "memory", "io"):
+        path = pressure_root / resource
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            fields = line.split()
+            level = fields[0]
+            if level not in {"some", "full"}:
+                raise ValueError(f"{path}: unknown pressure level {level!r}")
+            metrics: dict[str, float | int] = {}
+            for field in fields[1:]:
+                name, separator, value = field.partition("=")
+                if not separator:
+                    raise ValueError(f"{path}: malformed pressure field {field!r}")
+                try:
+                    metrics[name] = int(value) if name == "total" else float(value)
+                except ValueError as error:
+                    raise ValueError(f"{path}: invalid pressure value {field!r}") from error
+            if not {"avg10", "avg60", "avg300", "total"} <= metrics.keys():
+                raise ValueError(f"{path}: incomplete pressure data for {level}")
+            pressure[f"{resource}_{level}"] = metrics
+    return pressure
+
+
 def _read_process_counters(pid: int, proc_root: Path) -> dict[str, int]:
     process_root = proc_root / str(pid)
     stat = (process_root / "stat").read_text(encoding="utf-8")
@@ -81,6 +110,7 @@ class ProcTelemetrySampler:
         self._proc_root = proc_root
         self._previous = self._read_snapshot()
         self._start_snapshot = self._previous
+        self._previous_pressure = _read_pressure(proc_root)
         self._started = time.monotonic()
         self._previous_time = self._started
         self._samples: list[dict[str, int | float]] = []
@@ -137,8 +167,21 @@ class ProcTelemetrySampler:
             ),
             "process_virtual_memory_bytes": current["process"]["virtual_memory_bytes"],
         }
+        current_pressure = _read_pressure(self._proc_root)
+        for key, metrics in current_pressure.items():
+            previous_metrics = self._previous_pressure.get(key)
+            for average in ("avg10", "avg60", "avg300"):
+                sample[f"psi_{key}_{average}"] = float(metrics[average])
+            if previous_metrics is not None:
+                stalled_us = int(metrics["total"]) - int(previous_metrics["total"])
+                if stalled_us < 0:
+                    raise ValueError(f"/proc/pressure/{key}: total stall time decreased")
+                sample[f"psi_{key}_stall_percent"] = (
+                    stalled_us / (elapsed * 10_000) if elapsed > 0 else 0.0
+                )
         self._samples.append(sample)
         self._previous = current
+        self._previous_pressure = current_pressure
         self._previous_time = now
 
     def stop(self) -> dict[str, object]:
@@ -171,6 +214,20 @@ class ProcTelemetrySampler:
                 "mean": statistics.fmean(system_cpu),
                 "max": max(system_cpu),
                 "normalization": "percentage of total system CPU capacity",
+            },
+            "pressure": {
+                "available": any(
+                    key.startswith("psi_") for sample in self._samples for key in sample
+                ),
+                "sampled_metrics": sorted(
+                    {
+                        key
+                        for sample in self._samples
+                        for key in sample
+                        if key.startswith("psi_")
+                    }
+                ),
+                "scope": "guest /proc/pressure during server_ready_through_load_completion",
             },
             "context_switches": {
                 "process_voluntary": last["process_voluntary_context_switches"]

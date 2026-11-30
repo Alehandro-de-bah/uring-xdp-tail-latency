@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import signal
 import shutil
 import socket
@@ -244,6 +245,7 @@ def main() -> int:
         "phases": {},
         "telemetry": {
             "process_system": None,
+            "load_generator": None,
             "xdp_counters": {
                 "enabled": bool(args.xdp_interface),
                 "scope": "server_lifetime_including_startup_and_warmup",
@@ -375,8 +377,39 @@ def main() -> int:
                     raise RuntimeError("background traffic generator failed to start")
             metadata["phases"]["measurement_started_at_utc"] = datetime.now(timezone.utc).isoformat()
             with raw_path.open("w", encoding="utf-8") as raw:
-                subprocess.run([*common, "-d", f"{args.duration_seconds}s", "--latency", url], check=True,
-                               stdout=raw, stderr=subprocess.STDOUT)
+                child_usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+                measurement_started = time.monotonic()
+                try:
+                    subprocess.run(
+                        [*common, "-d", f"{args.duration_seconds}s", "--latency", url],
+                        check=True,
+                        stdout=raw,
+                        stderr=subprocess.STDOUT,
+                    )
+                finally:
+                    measurement_wall_seconds = time.monotonic() - measurement_started
+                    child_usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    user_cpu_seconds = (
+                        child_usage_after.ru_utime - child_usage_before.ru_utime
+                    )
+                    system_cpu_seconds = (
+                        child_usage_after.ru_stime - child_usage_before.ru_stime
+                    )
+                    metadata["telemetry"]["load_generator"] = {
+                        "process": "wrk2",
+                        "scope": "measurement_only",
+                        "wall_seconds": measurement_wall_seconds,
+                        "user_cpu_seconds": user_cpu_seconds,
+                        "system_cpu_seconds": system_cpu_seconds,
+                        "cpu_percent_of_one_logical_cpu": (
+                            (user_cpu_seconds + system_cpu_seconds)
+                            / measurement_wall_seconds
+                            * 100
+                            if measurement_wall_seconds > 0
+                            else 0.0
+                        ),
+                        "source": "resource.getrusage(RUSAGE_CHILDREN) delta",
+                    }
             metadata["phases"]["measurement_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         run_id = stamp
         samples = convert_spectrum(raw_path, csv_path, run_id, args.response_body_size,
