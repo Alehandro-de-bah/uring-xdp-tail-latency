@@ -162,7 +162,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fixed-buffers", action="store_true")
     parser.add_argument("--fixed-files", action="store_true")
     parser.add_argument("--xdp-interface")
-    parser.add_argument("--xdp-mode", choices=("generic", "native"), default="generic")
+    parser.add_argument(
+        "--xdp-mode", choices=("generic", "native", "hardware"), default="generic"
+    )
     parser.add_argument("--xdp-port", action="append", default=[])
     parser.add_argument("--xdp-ip", action="append", default=[])
     parser.add_argument("--response-body-size", type=int, default=64)
