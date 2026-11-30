@@ -11,7 +11,17 @@ from analysis.optimizer import _nearest_rank, analyze_holdout_series, analyze_se
 
 
 class OptimizerTests(unittest.TestCase):
-    def write_series(self, root, *, cpu_percent=20.0, scenario_p99=None):
+    def write_series(
+        self,
+        root,
+        *,
+        cpu_percent=20.0,
+        scenario_p99=None,
+        noise_bps=0,
+        network_namespace=None,
+        xdp_drop=False,
+        xdp_dropped=100,
+    ):
         results_dir = root / "results"
         results_dir.mkdir()
         matrix = {
@@ -19,10 +29,11 @@ class OptimizerTests(unittest.TestCase):
             "minimum_observations": 100,
             "minimum_throughput_fraction": 0.95,
             "loads": {
-                "moderate": {
-                    "rps": 1000,
-                    "noise_bps": 0,
-                }
+                "moderate": {"rps": 1000, "noise_bps": noise_bps}
+            },
+            "common": {
+                "xdp_mode": "native",
+                "xdp_ip": ["198.18.11.3:drop"] if xdp_drop else [],
             },
             "scenarios": {
                 "baseline": {
@@ -93,7 +104,8 @@ class OptimizerTests(unittest.TestCase):
                     "run_name": run_name,
                     "status": "completed",
                     "configuration": {
-                        "load": {"target_rps": 1000, "noise_rate_bps": 0},
+                        "load": {"target_rps": 1000, "noise_rate_bps": noise_bps},
+                        "server": {"network_namespace": network_namespace},
                         "io_uring": {
                             key: scenario[key]
                             for key in (
@@ -103,7 +115,16 @@ class OptimizerTests(unittest.TestCase):
                                 "fixed_files",
                             )
                         },
-                        "xdp": {"enabled": scenario["xdp"]},
+                        "xdp": {
+                            "enabled": scenario["xdp"],
+                            "mode": "native" if scenario["xdp"] else None,
+                            "port_rules": [],
+                            "ip_rules": (
+                                ["198.18.11.3:drop"]
+                                if scenario["xdp"] and xdp_drop
+                                else []
+                            ),
+                        },
                     },
                     "result": {"csv_observations": 100},
                     "artifacts": {
@@ -115,8 +136,23 @@ class OptimizerTests(unittest.TestCase):
                             "process_cpu_percent": {"mean": cpu_percent},
                         },
                         "xdp_counters": {
-                            "values": {"passed": 100, "dropped": 0, "aborted": 0},
+                            "values": {
+                                "passed": 100,
+                                "dropped": xdp_dropped if scenario["xdp"] and xdp_drop else 0,
+                                "aborted": 0,
+                            },
                         },
+                        "server_udp_counters": (
+                            {
+                                "delta": {
+                                    "NoPorts": (
+                                        0 if scenario["xdp"] and xdp_drop else 100
+                                    )
+                                }
+                            }
+                            if noise_bps > 0 and network_namespace
+                            else None
+                        ),
                     },
                 }
                 (results_dir / f"{run_name}-timestamp.meta.json").write_text(
@@ -174,6 +210,8 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(result["recommendation"]["scenario"], "joint")
             self.assertEqual(result["recommendation"]["p99_reduction_vs_baseline_percent"], 50.0)
             self.assertTrue(result["recommendation"]["configuration"]["xdp"]["enabled"])
+            self.assertEqual(len(result["replicate_results"]), 8)
+            self.assertEqual(result["replicate_results"][0]["p99_9_ms"], 0.01)
 
     def test_reports_no_recommendation_when_cpu_budget_excludes_all_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -234,6 +272,10 @@ class OptimizerTests(unittest.TestCase):
                 result["profiles"]["moderate"]["status"],
                 "confirmed_improvement",
             )
+            self.assertEqual(
+                len(result["profiles"]["moderate"]["replicate_results"]),
+                4,
+            )
 
     def test_holdout_marks_noisy_candidate_as_inconclusive(self):
         noisy_p99 = {
@@ -267,6 +309,55 @@ class OptimizerTests(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             with self.assertRaisesRegex(ValueError, "joint"):
+                analyze_series(results_dir, matrix_path, "moderate", 50.0)
+
+    def test_accepts_expected_xdp_noise_drops_in_namespace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_series(
+                Path(directory),
+                noise_bps=5_000_000,
+                network_namespace="i11-server",
+                xdp_drop=True,
+            )
+
+            result = analyze_series(results_dir, matrix_path, "moderate", 50.0)
+
+            self.assertEqual(len(result["scenarios"]), 4)
+            self.assertEqual(
+                sum(
+                    run["scenario"] in {"xdp-only", "joint"}
+                    for run in result["replicate_results"]
+                ),
+                4,
+            )
+
+    def test_rejects_drop_rule_that_did_not_drop_packets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_series(
+                Path(directory),
+                noise_bps=5_000_000,
+                network_namespace="i11-server",
+                xdp_drop=True,
+                xdp_dropped=0,
+            )
+
+            with self.assertRaisesRegex(ValueError, "DROP rules dropped no packets"):
+                analyze_series(results_dir, matrix_path, "moderate", 50.0)
+
+    def test_rejects_baseline_noise_that_never_reached_udp_stack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results_dir, matrix_path = self.write_series(
+                Path(directory),
+                noise_bps=5_000_000,
+                network_namespace="i11-server",
+                xdp_drop=True,
+            )
+            metadata_path = next(results_dir.glob("baseline-moderate-r1-a1-*.meta.json"))
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["telemetry"]["server_udp_counters"]["delta"]["NoPorts"] = 0
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "baseline UDP noise missed"):
                 analyze_series(results_dir, matrix_path, "moderate", 50.0)
 
 

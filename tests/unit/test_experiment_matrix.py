@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class ExperimentMatrixTests(unittest.TestCase):
     def write_run(self, output_dir, run_name, *, observations=100_000, throughput=1000,
-                  wrk2_summary="", xdp_enabled=False, xdp_counters=None):
+                  wrk2_summary="", xdp_enabled=False, xdp_counters=None, xdp_ip_rules=None,
+                  noise_rate_bps=0, server_netns=None, udp_no_ports_delta=None):
         wrk2_path = output_dir / f"{run_name}.wrk2.txt"
         wrk2_path.write_text(
             f"{wrk2_summary}\nRequests/sec: {throughput:.2f}\n",
@@ -34,8 +35,10 @@ class ExperimentMatrixTests(unittest.TestCase):
                     "interface": "lo" if xdp_enabled else None,
                     "mode": "generic" if xdp_enabled else None,
                     "port_rules": ["9000:pass"] if xdp_enabled else [],
-                    "ip_rules": [],
+                    "ip_rules": xdp_ip_rules or [],
                 },
+                "load": {"noise_rate_bps": noise_rate_bps},
+                "server": {"network_namespace": server_netns},
             },
             "artifacts": {
                 "wrk2_output": str(wrk2_path.resolve()),
@@ -60,19 +63,25 @@ class ExperimentMatrixTests(unittest.TestCase):
                     if xdp_counters is not None
                     else {"passed": 100, "dropped": 0, "aborted": 0},
                 },
+                "server_udp_counters": (
+                    {"delta": {"NoPorts": udp_no_ports_delta}}
+                    if udp_no_ports_delta is not None
+                    else None
+                ),
             },
         }
         (output_dir / f"{run_name}-timestamp.meta.json").write_text(
             json.dumps(metadata), encoding="utf-8"
         )
 
-    def validate(self, output_dir, run_name, *, target_rps=1000, xdp_enabled=False):
+    def validate(self, output_dir, run_name, *, target_rps=1000, xdp_enabled=False,
+                 xdp_ip_rules=None):
         expected_xdp = {
             "enabled": xdp_enabled,
             "interface": "lo" if xdp_enabled else None,
             "mode": "generic" if xdp_enabled else None,
             "port_rules": ["9000:pass"] if xdp_enabled else [],
-            "ip_rules": [],
+            "ip_rules": xdp_ip_rules or [],
         }
         return validate_run(
             output_dir,
@@ -223,7 +232,78 @@ class ExperimentMatrixTests(unittest.TestCase):
 
             self.assertEqual(
                 self.validate(output_dir, run_name, xdp_enabled=True),
-                "XDP recorded dropped or aborted packets",
+                "XDP recorded unexpected dropped packets",
+            )
+
+    def test_run_validation_accepts_expected_xdp_noise_drops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-xdp-noise-drop"
+            self.write_run(
+                output_dir,
+                run_name,
+                xdp_enabled=True,
+                xdp_ip_rules=["198.18.11.3:drop"],
+                xdp_counters={"passed": 100, "dropped": 500, "aborted": 0},
+                noise_rate_bps=5_000_000,
+                server_netns="i11-server",
+                udp_no_ports_delta=0,
+            )
+
+            self.assertIsNone(
+                self.validate(
+                    output_dir,
+                    run_name,
+                    xdp_enabled=True,
+                    xdp_ip_rules=["198.18.11.3:drop"],
+                )
+            )
+
+    def test_run_validation_rejects_configured_drop_rule_without_drops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-xdp-noise-drop"
+            self.write_run(
+                output_dir,
+                run_name,
+                xdp_enabled=True,
+                xdp_ip_rules=["198.18.11.3:drop"],
+                xdp_counters={"passed": 100, "dropped": 0, "aborted": 0},
+            )
+
+            self.assertEqual(
+                self.validate(
+                    output_dir,
+                    run_name,
+                    xdp_enabled=True,
+                    xdp_ip_rules=["198.18.11.3:drop"],
+                ),
+                "configured XDP DROP rules did not drop any packets",
+            )
+
+    def test_run_validation_requires_baseline_udp_noise_to_reach_server_stack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            run_name = "001-baseline-noise"
+            self.write_run(
+                output_dir,
+                run_name,
+                noise_rate_bps=5_000_000,
+                server_netns="i11-server",
+                udp_no_ports_delta=100,
+            )
+            self.assertIsNone(self.validate(output_dir, run_name))
+
+            self.write_run(
+                output_dir,
+                run_name,
+                noise_rate_bps=5_000_000,
+                server_netns="i11-server",
+                udp_no_ports_delta=0,
+            )
+            self.assertEqual(
+                self.validate(output_dir, run_name),
+                "baseline UDP noise did not reach the server network stack",
             )
 
     def test_run_validation_accepts_complete_run(self):
