@@ -83,6 +83,11 @@ def main():
             raise AssertionError("metadata must contain the effective io_uring configuration")
         if metadata["telemetry"]["process_system"]["sample_count"] < 1:
             raise AssertionError("metadata must include process and system telemetry samples")
+        load_generator_telemetry = metadata["telemetry"]["load_generator"]["per_second"]
+        if load_generator_telemetry["sample_count"] < 1:
+            raise AssertionError("metadata must include per-second wrk2 telemetry")
+        if "timestamp_utc" not in load_generator_telemetry["samples"][-1]:
+            raise AssertionError("wrk2 telemetry samples must have UTC timestamps")
         if metadata["telemetry"]["xdp_counters"]["enabled"]:
             raise AssertionError("XDP must be marked disabled when no XDP interface was requested")
 

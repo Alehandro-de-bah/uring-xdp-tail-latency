@@ -16,6 +16,8 @@
 │   ├── run_experiment.py                 # open-loop runner wrk2
 │   ├── run_experiment_matrix.py           # оркестратор матрицы Issue #9
 │   ├── generate_background_noise.py      # rate-limited UDP noise
+│   ├── setup_issue_11_veth.sh             # изолированные netns и veth для XDP
+│   ├── cleanup_issue_11_veth.sh           # удаление этой тестовой топологии
 │   └── experiment_telemetry.py           # Linux environment and resource telemetry
 ├── docs/
 │   ├── architecture-and-parameters.md     # модель пути запроса и параметры эксперимента
@@ -190,7 +192,14 @@ python3 -m pip install -r requirements-analysis.txt
 jupyter lab analysis/latency_analysis.ipynb
 ```
 
-Notebook читает CSV-файлы из `results/`, рассчитывает перцентили по исходным измерениям, строит CDF с логарифмической осью задержки, CCDF в log-log масштабе и график задержки во времени. CDF и CCDF экспортируются в PDF в `results/figures/`; в легенде используется имя CSV без технического `run_id`. Для сравнимых научных результатов запускайте несколько повторов с одинаковыми параметрами и сохраняйте каждый CSV отдельно. В notebook нет демонстрационных данных: графики строятся только по реальным файлам экспериментов.
+Notebook сохраняет отдельные CDF/CCDF и time-series графики для корневых CSV
+от closed-loop `latency_lab bench`; если таких CSV нет, этот раздел корректно
+пропускается. Дополнительно он читает завершённые manifest-серии Issue #10 и
+Issue #11, рассчитывает nearest-rank P95/P99/P99.9 внутри каждого прогона и
+сравнивает независимые реплики по медиане и IQR. Векторные графики по сценариям,
+P99-vs-CPU и holdout bootstrap-интервалы сохраняются в `results/figures/`.
+Метод и выводы описаны в
+[`docs/results-and-recommendations.md`](docs/results-and-recommendations.md).
 
 ## Оптимизация параметров эксперимента
 
@@ -278,7 +287,9 @@ python3 scripts/run_experiment.py \
 [`docs/experiment-methodology.md`](docs/experiment-methodology.md). Проверить порядок
 и команды без запуска измерений можно через
 `python3 scripts/run_experiment_matrix.py --dry-run --xdp-interface <iface>
---noise-host <address>`. Полный запуск выполняет 60 реплик последовательно, с
+--noise-host <address>`. Для топологии с отдельными network namespaces передайте
+`--server-netns <namespace>`; сам runner должен выполняться в namespace клиента.
+Полный запуск выполняет 60 реплик последовательно, с
 рандомизацией и паузами охлаждения, проверяет фактическое число наблюдений,
 повторяет невалидные реплики до трёх раз и сохраняет результаты в
 `series-manifest.json`.
@@ -286,15 +297,38 @@ python3 scripts/run_experiment.py \
 Для каждого прогона рядом с CSV создаётся `<run>.meta.json` со статусом запуска,
 версией ядра, типом среды (WSL2, VM, контейнер или bare metal), моделью CPU,
 сетевым интерфейсом и точной конфигурацией сервера, `io_uring` и XDP. Файл также
-содержит выборки CPU процесса и системы, context switches, число системных
-прерываний и память процесса. Если ядро предоставляет `/proc/pressure`, сохраняются
-гостевые PSI CPU/memory/I/O на интервалах telemetry. Отдельно записываются user/system
-CPU time и загрузка одного логического ядра для `wrk2` во время измерения. Серверная
-telemetry начинается после готовности сервера и охватывает прогрев и нагрузку; CPU
-процесса нормирован на одно логическое ядро и может превышать 100%. PSI внутри WSL2
-не показывает давление и планирование на Windows-хосте. XDP-счётчики записываются
-при штатной остановке и охватывают срок жизни программы, включая готовность сервера
-и прогрев.
+содержит временные ряды CPU, переключений контекста и scheduler run-queue wait
+отдельно для сервера и `wrk2`, с UTC timestamp для корреляции. Если ядро
+предоставляет `/proc/pressure`, сохраняются гостевые PSI CPU/memory/I/O на
+интервалах telemetry. Дополнительно записываются user/system CPU time `wrk2` и
+серверные UDP-счётчики network namespace, если он задан. Серверная telemetry
+начинается после готовности сервера и охватывает прогрев и нагрузку; CPU процесса
+нормирован на одно логическое ядро и может превышать 100%. PSI внутри WSL2 не
+показывает планирование на Windows-хосте. Опция `--windows-host-telemetry` включает
+синхронный сбор host CPU, дисковых байтов/с и `vmmemWSL` из Windows через PowerShell;
+фактический интервал записывается в metadata и raw JSONL. Этот сборщик добавляет
+небольшую нагрузку и должен быть одинаково включён во всех сравниваемых прогонах.
+XDP-счётчики записываются при штатной остановке.
+
+Для проверки XDP на реальном виртуальном Ethernet-пути WSL2 создайте тестовую
+топологию:
+
+```bash
+sudo ./scripts/setup_issue_11_veth.sh
+```
+
+Скрипт создаёт `i11-client` и `i11-server`, соединённые парой veth в сети
+`198.18.11.0/24`; адрес `.2` — HTTP-сервер, `.3` — отдельный IP шума. Запускайте
+runner из `i11-client`, сервер — в `i11-server`. В XDP-сценарии правило
+`--xdp-ip 198.18.11.3:drop` отбрасывает UDP-шум на отдельный адрес, не затрагивая
+HTTP на `198.18.11.2`; native XDP доступен на veth в проверенной WSL2-конфигурации.
+Для такой пары ожидаются `dropped > 0` и `Udp NoPorts` delta `0` в серверном
+namespace. В baseline без XDP тот же шум должен увеличить `Udp NoPorts`.
+Топология очищается явно:
+
+```bash
+sudo ./scripts/cleanup_issue_11_veth.sh
+```
 
 Необязательный `--perf-stat` подключает `perf stat` к серверу на время замера,
 сохраняя результат в `*.perf.stat.txt`:

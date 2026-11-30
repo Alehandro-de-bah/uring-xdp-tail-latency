@@ -124,6 +124,10 @@ def build_command(plan: dict[str, object], entry: dict[str, object], args: argpa
         value = getattr(args, key.replace("-", "_"), None)
         if value is not None:
             command.extend((option, str(value)))
+    if args.server_netns:
+        command.extend(("--server-netns", args.server_netns))
+    if args.windows_host_telemetry:
+        command.append("--windows-host-telemetry")
     for option, key in (("--rps", "rps"), ("--threads", "threads"),
                         ("--connections", "connections"), ("--warmup-seconds", "warmup_seconds"),
                         ("--duration-seconds", "duration_seconds"), ("--noise-bps", "noise_bps")):
@@ -248,8 +252,44 @@ def validate_run(output_dir: Path, run_name: str, minimum_observations: int,
             return "XDP counters are incomplete in metadata"
         if counters["passed"] <= 0:
             return "XDP did not record any passed packets"
-        if counters["dropped"] or counters["aborted"]:
-            return "XDP recorded dropped or aborted packets"
+        drop_rules = expected_xdp.get("port_rules", []) + expected_xdp.get("ip_rules", [])
+        expects_drops = any(rule.rsplit(":", 1)[-1] == "drop" for rule in drop_rules)
+        if counters["aborted"]:
+            return "XDP recorded aborted packets"
+        if expects_drops and counters["dropped"] <= 0:
+            return "configured XDP DROP rules did not drop any packets"
+        if not expects_drops and counters["dropped"]:
+            return "XDP recorded unexpected dropped packets"
+        load_config = configuration.get("load")
+        server_config = configuration.get("server")
+        if (
+            expects_drops
+            and isinstance(load_config, dict)
+            and load_config.get("noise_rate_bps", 0) > 0
+            and isinstance(server_config, dict)
+            and server_config.get("network_namespace")
+        ):
+            udp_stats = metadata.get("telemetry", {}).get("server_udp_counters")
+            udp_delta = udp_stats.get("delta") if isinstance(udp_stats, dict) else None
+            if not isinstance(udp_delta, dict):
+                return "server namespace UDP counters are missing for the XDP noise-drop run"
+            if udp_delta.get("NoPorts") != 0:
+                return "dropped UDP noise reached the server network stack"
+    else:
+        load_config = configuration.get("load")
+        server_config = configuration.get("server")
+        if (
+            isinstance(load_config, dict)
+            and load_config.get("noise_rate_bps", 0) > 0
+            and isinstance(server_config, dict)
+            and server_config.get("network_namespace")
+        ):
+            udp_stats = metadata.get("telemetry", {}).get("server_udp_counters")
+            udp_delta = udp_stats.get("delta") if isinstance(udp_stats, dict) else None
+            if not isinstance(udp_delta, dict):
+                return "server namespace UDP counters are missing for the baseline noise run"
+            if udp_delta.get("NoPorts", 0) <= 0:
+                return "baseline UDP noise did not reach the server network stack"
     return None
 
 
@@ -267,9 +307,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wrk2")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--server-netns")
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--xdp-interface")
     parser.add_argument("--noise-host")
+    parser.add_argument("--windows-host-telemetry", action="store_true")
     parser.add_argument("--cooldown-seconds", type=int)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--continue-on-error", action="store_true")

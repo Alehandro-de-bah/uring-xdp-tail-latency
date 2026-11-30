@@ -45,6 +45,20 @@ def _nearest_rank(histogram: Counter[int], quantile: float) -> int:
     raise ValueError("histogram counts are inconsistent")
 
 
+def _replicate_summary(run: dict[str, Any], profile: str) -> dict[str, Any]:
+    return {
+        "profile": profile,
+        "scenario": run["scenario"],
+        "run_name": run["run_name"],
+        "observations": run["observations"],
+        "p95_ms": run["p95_ns"] / 1_000_000,
+        "p99_ms": run["p99_ns"] / 1_000_000,
+        "p99_9_ms": run["p99_9_ns"] / 1_000_000,
+        "throughput_rps": run["throughput_rps"],
+        "process_cpu_percent": run["process_cpu_percent"],
+    }
+
+
 def _read_latency_histogram(path: Path) -> Counter[int]:
     histogram: Counter[int] = Counter()
     with path.open(newline="", encoding="utf-8") as source:
@@ -206,6 +220,15 @@ def _load_run(
             raise ValueError(f"{metadata_path}: io_uring setting {key!r} does not match matrix")
     if xdp.get("enabled") != scenario["xdp"]:
         raise ValueError(f"{metadata_path}: XDP setting does not match matrix")
+    common = plan.get("common", {})
+    if scenario["xdp"]:
+        expected_mode = common.get("xdp_mode")
+        if expected_mode is not None and xdp.get("mode") != expected_mode:
+            raise ValueError(f"{metadata_path}: XDP mode does not match matrix")
+        for metadata_key, plan_key in (("port_rules", "xdp_port"), ("ip_rules", "xdp_ip")):
+            expected_rules = common.get(plan_key)
+            if expected_rules is not None and xdp.get(metadata_key, []) != expected_rules:
+                raise ValueError(f"{metadata_path}: XDP rules do not match matrix")
 
     result = metadata.get("result")
     observations = result.get("csv_observations") if isinstance(result, dict) else None
@@ -262,13 +285,44 @@ def _load_run(
         counters = xdp_telemetry.get("values") if isinstance(xdp_telemetry, dict) else None
         if (
             not isinstance(counters, dict)
-            or not isinstance(counters.get("passed"), int)
-            or isinstance(counters.get("passed"), bool)
-            or counters["passed"] <= 0
+            or any(
+                not isinstance(counters.get(key), int)
+                or isinstance(counters.get(key), bool)
+                for key in ("passed", "dropped", "aborted")
+            )
         ):
-            raise ValueError(f"{metadata_path}: XDP pass counters are missing")
-        if counters.get("dropped") != 0 or counters.get("aborted") != 0:
-            raise ValueError(f"{metadata_path}: XDP recorded drops or aborted packets")
+            raise ValueError(f"{metadata_path}: XDP counters are missing or incomplete")
+        if counters["passed"] <= 0:
+            raise ValueError(f"{metadata_path}: XDP did not pass any packets")
+        if counters["aborted"] != 0:
+            raise ValueError(f"{metadata_path}: XDP recorded aborted packets")
+        port_rules = xdp.get("port_rules", [])
+        ip_rules = xdp.get("ip_rules", [])
+        if (
+            not isinstance(port_rules, list)
+            or not isinstance(ip_rules, list)
+            or any(not isinstance(rule, str) for rule in port_rules + ip_rules)
+        ):
+            raise ValueError(f"{metadata_path}: XDP rules are invalid")
+        expects_drops = any(
+            rule.rsplit(":", 1)[-1] == "drop" for rule in port_rules + ip_rules
+        )
+        if expects_drops and counters["dropped"] <= 0:
+            raise ValueError(f"{metadata_path}: configured XDP DROP rules dropped no packets")
+        if not expects_drops and counters["dropped"] != 0:
+            raise ValueError(f"{metadata_path}: XDP recorded unexpected dropped packets")
+
+    server = configuration.get("server")
+    server_namespace = server.get("network_namespace") if isinstance(server, dict) else None
+    if load["noise_bps"] > 0 and server_namespace:
+        udp_telemetry = telemetry.get("server_udp_counters") if isinstance(telemetry, dict) else None
+        udp_delta = udp_telemetry.get("delta") if isinstance(udp_telemetry, dict) else None
+        if not isinstance(udp_delta, dict) or not isinstance(udp_delta.get("NoPorts"), int):
+            raise ValueError(f"{metadata_path}: server namespace UDP counters are missing")
+        if expected_xdp and expects_drops and udp_delta["NoPorts"] != 0:
+            raise ValueError(f"{metadata_path}: dropped UDP noise reached the server stack")
+        if not expected_xdp and udp_delta["NoPorts"] <= 0:
+            raise ValueError(f"{metadata_path}: baseline UDP noise missed the server stack")
 
     minimum_throughput = load["rps"] * plan["minimum_throughput_fraction"]
     if throughput < minimum_throughput:
@@ -279,7 +333,9 @@ def _load_run(
         "io_uring": io_uring,
         "xdp": xdp,
         "xdp_enabled": expected_xdp,
+        "p95_ns": _nearest_rank(histogram, 0.95),
         "p99_ns": _nearest_rank(histogram, 0.99),
+        "p99_9_ns": _nearest_rank(histogram, 0.999),
         "observations": observations,
         "throughput_rps": throughput,
         "process_cpu_percent": float(process_cpu),
@@ -507,6 +563,9 @@ def analyze_series(
         "maximum_process_cpu_percent": max_process_cpu_percent,
         "excluded_manifest_attempts": excluded,
         "scenarios": summaries,
+        "replicate_results": [
+            _replicate_summary(run, profile) for run in observations
+        ],
         "factor_effects": effects,
         "scenario_comparisons_vs_baseline": comparisons,
         "feasible_scenarios": feasible,
@@ -623,6 +682,9 @@ def analyze_holdout_series(
             "max_process_cpu_percent": max_process_cpu_percent,
             "constraints_met": constraints_met,
             "status": status,
+            "replicate_results": [
+                _replicate_summary(run, profile) for run in observations
+            ],
         }
 
     return {

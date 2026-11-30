@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "issue": 11,
+  "purpose": "factorial screening on veth with intentional native-XDP noise drops",
+  "seed": 2026113002,
+  "replicates": 2,
+  "max_attempts": 1,
+  "cooldown_seconds": 20,
+  "peak_cooldown_seconds": 20,
+  "minimum_observations": 100000,
+  "minimum_throughput_fraction": 0.95,
+  "common": {
+    "threads": 4,
+    "connections": 128,
+    "response_body_size": 64,
+    "xdp_mode": "native",
+    "xdp_ip": ["198.18.11.3:drop"]
+  },
+  "scenarios": {
+    "baseline": {
+      "queue_depth": 256,
+      "batch_size": 32,
+      "fixed_buffers": false,
+      "fixed_files": false,
+      "xdp": false
+    },
+    "io_uring-only": {
+      "queue_depth": 512,
+      "batch_size": 64,
+      "fixed_buffers": true,
+      "fixed_files": true,
+      "xdp": false
+    },
+    "xdp-only": {
+      "queue_depth": 256,
+      "batch_size": 32,
+      "fixed_buffers": false,
+      "fixed_files": false,
+      "xdp": true
+    },
+    "joint": {
+      "queue_depth": 512,
+      "batch_size": 64,
+      "fixed_buffers": true,
+      "fixed_files": true,
+      "xdp": true
+    }
+  },
+  "loads": {
+    "veth_2500_rps_5mbit_noise": {
+      "rps": 2500,
+      "noise_bps": 5000000,
+      "warmup_seconds": 10,
+      "duration_seconds": 60,
+      "scenarios": ["baseline", "io_uring-only", "xdp-only", "joint"]
+    }
+  }
+}
