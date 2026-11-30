@@ -35,3 +35,5 @@ IQR P99 около секунды в пяти из шести сравнивае
 
 Артефакты всех запусков и manifest сохранены локально в
 `results/issue-11-validation-20261129-run2/`; каталог результатов исключён из Git.
+Дополнительный разбор временной вариативности и `io_uring` setup flags:
+[docs/issue-11-variability-investigation.md](./issue-11-variability-investigation.md).
