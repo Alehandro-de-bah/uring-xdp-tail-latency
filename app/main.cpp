@@ -35,7 +35,7 @@ void print_usage(std::ostream& output) {
            << "  --response-body-size N  HTTP response body size in bytes (default: 0)\n"
            << "  --xdp                Enable the optional eBPF/XDP backend\n"
            << "  --xdp-interface NAME Network interface for XDP\n"
-           << "  --xdp-mode MODE      XDP attach mode: generic or native (default: generic)\n"
+           << "  --xdp-mode MODE      XDP attach mode: generic, native, or hardware (default: generic)\n"
            << "  --xdp-port RULE      Port rule PORT:pass|drop; may be repeated\n"
            << "  --xdp-ip RULE        IPv4 rule ADDRESS:pass|drop; may be repeated\n"
            << "\n"
@@ -145,8 +145,11 @@ latency_lab::config::ExperimentConfig parse_arguments(int argc, char* argv[]) {
                 config.xdp.attach_mode = latency_lab::config::XdpAttachMode::generic;
             } else if (value == "native") {
                 config.xdp.attach_mode = latency_lab::config::XdpAttachMode::native;
+            } else if (value == "hardware") {
+                config.xdp.attach_mode = latency_lab::config::XdpAttachMode::hardware;
             } else {
-                throw std::invalid_argument("--xdp-mode must be either generic or native");
+                throw std::invalid_argument(
+                    "--xdp-mode must be generic, native, or hardware");
             }
         } else if (option == "--xdp-port") {
             const auto [port_text, action] = parse_xdp_rule(value, "--xdp-port");
