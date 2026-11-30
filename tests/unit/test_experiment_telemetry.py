@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.experiment_telemetry import (
     ProcTelemetrySampler,
+    _read_pressure,
     _read_process_counters,
     _read_system_counters,
     collect_environment,
@@ -27,7 +28,6 @@ class ProcCounterTests(unittest.TestCase):
                 "intr 67890 1 2\n",
                 encoding="utf-8",
             )
-
             self.assertEqual(
                 _read_system_counters(proc_root),
                 {
@@ -35,6 +35,35 @@ class ProcCounterTests(unittest.TestCase):
                     "cpu_idle": 420,
                     "context_switches": 12345,
                     "interrupts": 67890,
+                },
+            )
+
+    def test_pressure_counters_parse_available_levels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc_root = Path(directory)
+            pressure_root = proc_root / "pressure"
+            pressure_root.mkdir()
+            (pressure_root / "cpu").write_text(
+                "some avg10=0.25 avg60=0.10 avg300=0.02 total=1234\n"
+                "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                _read_pressure(proc_root),
+                {
+                    "cpu_some": {
+                        "avg10": 0.25,
+                        "avg60": 0.1,
+                        "avg300": 0.02,
+                        "total": 1234,
+                    },
+                    "cpu_full": {
+                        "avg10": 0.0,
+                        "avg60": 0.0,
+                        "avg300": 0.0,
+                        "total": 0,
+                    },
                 },
             )
 
