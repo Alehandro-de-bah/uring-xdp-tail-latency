@@ -19,9 +19,17 @@ import time
 from datetime import datetime, timezone
 
 if __package__:
-    from .experiment_telemetry import ProcTelemetrySampler, collect_environment
+    from .experiment_telemetry import (
+        ProcTelemetrySampler,
+        WindowsHostTelemetrySampler,
+        collect_environment,
+    )
 else:
-    from experiment_telemetry import ProcTelemetrySampler, collect_environment
+    from experiment_telemetry import (
+        ProcTelemetrySampler,
+        WindowsHostTelemetrySampler,
+        collect_environment,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +122,30 @@ def read_xdp_counters(server_log: Path) -> dict[str, int]:
     raise ValueError(f"server log does not contain final XDP counters: {server_log}")
 
 
+def parse_udp_protocol_counters(snmp_text: str) -> dict[str, int]:
+    lines = [line.split() for line in snmp_text.splitlines()]
+    for index, header in enumerate(lines[:-1]):
+        values = lines[index + 1]
+        if header[0:1] == ["Udp:"] and values[0:1] == ["Udp:"]:
+            if len(header) != len(values):
+                raise ValueError("/proc/net/snmp UDP header and values have different lengths")
+            return {name: int(value) for name, value in zip(header[1:], values[1:])}
+    raise ValueError("/proc/net/snmp does not contain UDP counters")
+
+
+def read_server_udp_counters(server_netns: str) -> dict[str, int]:
+    ip_executable = shutil.which("ip")
+    if ip_executable is None:
+        raise FileNotFoundError("reading server namespace counters requires iproute2")
+    result = subprocess.run(
+        [ip_executable, "netns", "exec", server_netns, "cat", "/proc/net/snmp"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return parse_udp_protocol_counters(result.stdout)
+
+
 def stop_process(process: subprocess.Popen[str] | None, signum: int, timeout: int,
                  name: str) -> str | None:
     if process is None or process.poll() is not None:
@@ -143,6 +175,10 @@ def parse_args() -> argparse.Namespace:
                         help="wrk2 executable name or path (default: wrk2)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument(
+        "--server-netns",
+        help="run latency_lab inside this Linux network namespace",
+    )
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--rps", type=int, required=True)
     parser.add_argument("--threads", type=int, default=2)
@@ -172,6 +208,11 @@ def parse_args() -> argparse.Namespace:
                         help="collect perf stat counters for the server process")
     parser.add_argument("--bpftrace", type=Path, metavar="SCRIPT",
                         help="run a bpftrace script during the measurement interval")
+    parser.add_argument(
+        "--windows-host-telemetry",
+        action="store_true",
+        help="sample Windows host CPU, disk, and WSL VM counters via powershell.exe",
+    )
     return parser.parse_args()
 
 
@@ -227,6 +268,7 @@ def main() -> int:
                 "binary": str(args.binary.resolve()),
                 "protocol": "http",
                 "response_body_size": args.response_body_size,
+                "network_namespace": args.server_netns,
             },
             "io_uring": {
                 "queue_depth": args.queue_depth,
@@ -239,6 +281,7 @@ def main() -> int:
             "xdp": {
                 "enabled": bool(args.xdp_interface),
                 "interface": args.xdp_interface,
+                "network_namespace": args.server_netns if args.xdp_interface else None,
                 "mode": args.xdp_mode if args.xdp_interface else None,
                 "port_rules": args.xdp_port,
                 "ip_rules": args.xdp_ip,
@@ -248,6 +291,8 @@ def main() -> int:
         "telemetry": {
             "process_system": None,
             "load_generator": None,
+            "windows_host": None,
+            "server_udp_counters": None,
             "xdp_counters": {
                 "enabled": bool(args.xdp_interface),
                 "scope": "server_lifetime_including_startup_and_warmup",
@@ -260,6 +305,10 @@ def main() -> int:
             "wrk2_output": str(raw_path),
             "server_log": str(server_log),
             "metadata": str(metadata_path),
+            "windows_host_telemetry": (
+                str(args.output_dir / f"{stem}.windows-host.jsonl")
+                if args.windows_host_telemetry else None
+            ),
         },
     }
 
@@ -280,6 +329,11 @@ def main() -> int:
             server_cmd += ["--xdp-port", rule]
         for rule in args.xdp_ip:
             server_cmd += ["--xdp-ip", rule]
+    if args.server_netns:
+        ip_executable = shutil.which("ip")
+        if ip_executable is None:
+            raise FileNotFoundError("--server-netns requires the iproute2 'ip' command")
+        server_cmd = [ip_executable, "netns", "exec", args.server_netns, *server_cmd]
 
     metadata["configuration"]["server"]["command"] = server_cmd
     metadata["profiles"] = {
@@ -296,13 +350,25 @@ def main() -> int:
     }
 
     server: subprocess.Popen[str] | None = None
+    load_generator: subprocess.Popen[str] | None = None
     noise: subprocess.Popen[str] | None = None
     profile_processes: dict[str, subprocess.Popen[str]] = {}
     sampler: ProcTelemetrySampler | None = None
+    load_sampler: ProcTelemetrySampler | None = None
+    windows_sampler: WindowsHostTelemetrySampler | None = None
     failure: BaseException | None = None
     cleanup_errors: list[str] = []
     try:
-        metadata["environment"] = collect_environment(args.host, args.xdp_interface)
+        metadata["environment"] = collect_environment(
+            args.host, args.xdp_interface if not args.server_netns else None
+        )
+        metadata["environment"]["network"]["server_network_namespace"] = args.server_netns
+        if args.server_netns and args.noise_bps:
+            metadata["telemetry"]["server_udp_counters"] = {
+                "scope": "server network namespace /proc/net/snmp over the experiment",
+                "network_namespace": args.server_netns,
+                "before": read_server_udp_counters(args.server_netns),
+            }
         if not args.binary.is_file():
             raise FileNotFoundError(f"latency_lab binary not found: {args.binary}")
         wrk2_path = shutil.which(args.wrk2)
@@ -327,6 +393,14 @@ def main() -> int:
             metadata["phases"]["server_ready_at_utc"] = datetime.now(timezone.utc).isoformat()
             sampler = ProcTelemetrySampler(server.pid)
             sampler.start()
+            if args.windows_host_telemetry:
+                host_sampler = WindowsHostTelemetrySampler(
+                    args.output_dir / f"{stem}.windows-host.jsonl",
+                    args.output_dir / f"{stem}.windows-host.log",
+                    args.warmup_seconds + args.duration_seconds + 5,
+                )
+                host_sampler.start()
+                windows_sampler = host_sampler
             url = f"http://{args.host}:{args.port}/"
             common = [wrk2_path, "-t", str(args.threads), "-c", str(args.connections),
                       "-R", str(args.rps)]
@@ -382,12 +456,15 @@ def main() -> int:
                 child_usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
                 measurement_started = time.monotonic()
                 try:
-                    subprocess.run(
+                    load_generator = subprocess.Popen(
                         [*common, "-d", f"{args.duration_seconds}s", "--latency", url],
-                        check=True,
                         stdout=raw,
                         stderr=subprocess.STDOUT,
+                        text=True,
                     )
+                    load_sampler = ProcTelemetrySampler(load_generator.pid)
+                    load_sampler.start()
+                    load_generator_return_code = load_generator.wait()
                 finally:
                     measurement_wall_seconds = time.monotonic() - measurement_started
                     child_usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -412,7 +489,20 @@ def main() -> int:
                         ),
                         "source": "resource.getrusage(RUSAGE_CHILDREN) delta",
                     }
+                if load_sampler is not None:
+                    metadata["telemetry"]["load_generator"]["per_second"] = (
+                        load_sampler.stop()
+                    )
+                    load_sampler = None
+                if load_generator_return_code != 0:
+                    raise subprocess.CalledProcessError(
+                        load_generator_return_code,
+                        [*common, "-d", f"{args.duration_seconds}s", "--latency", url],
+                    )
             metadata["phases"]["measurement_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
+            if sampler is not None:
+                metadata["telemetry"]["process_system"] = sampler.stop()
+                sampler = None
         run_id = stamp
         samples = convert_spectrum(raw_path, csv_path, run_id, args.response_body_size,
                                    args.rps, args.duration_seconds)
@@ -433,6 +523,20 @@ def main() -> int:
         error = stop_process(noise, signal.SIGTERM, 5, "background traffic generator")
         if error:
             cleanup_errors.append(error)
+        server_udp_counters = metadata["telemetry"]["server_udp_counters"]
+        if isinstance(server_udp_counters, dict):
+            try:
+                after = read_server_udp_counters(args.server_netns)
+                before = server_udp_counters["before"]
+                server_udp_counters["after"] = after
+                server_udp_counters["delta"] = {
+                    key: after[key] - before[key]
+                    for key in before
+                    if key in after
+                }
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                server_udp_counters["error"] = str(error)
+                cleanup_errors.append(f"failed to read server UDP counters: {error}")
         for name, process in profile_processes.items():
             profile_error = stop_process(process, signal.SIGINT, 10, name)
             if profile_error:
@@ -442,10 +546,25 @@ def main() -> int:
             metadata["profiles"][name]["stopped_by_runner"] = True
             if return_code not in (0, -signal.SIGINT, 128 + signal.SIGINT):
                 cleanup_errors.append(f"{name} exited with status {return_code}")
+        if load_generator is not None:
+            load_error = stop_process(load_generator, signal.SIGTERM, 5, "wrk2")
+            if load_error:
+                cleanup_errors.append(load_error)
+        if load_sampler is not None:
+            try:
+                metadata["telemetry"]["load_generator"]["per_second"] = load_sampler.stop()
+            except RuntimeError as error:
+                cleanup_errors.append(str(error))
         if sampler is not None:
             try:
                 metadata["telemetry"]["process_system"] = sampler.stop()
             except RuntimeError as error:
+                cleanup_errors.append(str(error))
+        if windows_sampler is not None:
+            try:
+                metadata["telemetry"]["windows_host"] = windows_sampler.stop()
+            except (OSError, RuntimeError, ValueError) as error:
+                metadata["telemetry"]["windows_host"] = {"error": str(error)}
                 cleanup_errors.append(str(error))
         server_error = stop_process(server, signal.SIGTERM, 10, "latency_lab server")
         if server_error:
@@ -466,6 +585,10 @@ def main() -> int:
             "server_log": server_log.is_file(),
             "perf_stat": perf_path.is_file() if args.perf_stat else False,
             "bpftrace": bpftrace_log.is_file() if args.bpftrace else False,
+            "windows_host_telemetry": (
+                (args.output_dir / f"{stem}.windows-host.jsonl").is_file()
+                if args.windows_host_telemetry else False
+            ),
         }
         write_metadata(metadata_path, metadata)
 
