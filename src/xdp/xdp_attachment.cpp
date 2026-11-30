@@ -61,9 +61,19 @@ XdpAttachment::XdpAttachment(const config::XdpConfig& config) : state_(std::make
         throw std::runtime_error("unknown XDP network interface: " + config.interface_name);
     }
 
-    state_->attach_flags = config.attach_mode == config::XdpAttachMode::generic
-                               ? XDP_FLAGS_SKB_MODE
-                               : XDP_FLAGS_DRV_MODE;
+    switch (config.attach_mode) {
+    case config::XdpAttachMode::generic:
+        state_->attach_flags = XDP_FLAGS_SKB_MODE;
+        break;
+    case config::XdpAttachMode::native:
+        state_->attach_flags = XDP_FLAGS_DRV_MODE;
+        break;
+    case config::XdpAttachMode::hardware:
+        state_->attach_flags = XDP_FLAGS_HW_MODE;
+        break;
+    default:
+        throw std::invalid_argument("invalid XDP attach mode");
+    }
 
     state_->object = bpf_object__open_file(LATENCY_LAB_DEFAULT_XDP_OBJECT, nullptr);
     const long open_error = libbpf_get_error(state_->object);
